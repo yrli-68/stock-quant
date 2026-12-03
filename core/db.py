@@ -8,6 +8,7 @@ import os
 import logging
 import threading
 import time
+from datetime import datetime
 import tempfile
 from contextlib import contextmanager
 from typing import Optional, List, Tuple
@@ -548,42 +549,64 @@ def store_kline(code: str, rows: list, exchange: str = None,
     if asset_type is None:
         asset_type = infer_asset_type(code, exchange)
     code, exchange, asset_type = normalize_instrument(code, exchange, asset_type)
-    try:
-        with get_write_connection(force=force) as conn:
-            if conn is None:
-                return
 
-            cursor = conn.cursor()
-            sql = """
-                REPLACE INTO daily_kline
-                (code, exchange, asset_type, trade_date, open, high, low, close,
-                 volume, amount, amplitude, change_pct, change_val, turnover_rate,
-                 adjust_type)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-            """
-            data = [(code, exchange, asset_type, *row, adjust_type) for row in rows]
-            cursor.executemany(sql, data)
-            try:
-                cal_rows = []
-                seen_dates = set()
-                for row in rows:
-                    ds = str(row[0])[:10]
-                    if ds not in seen_dates:
-                        seen_dates.add(ds)
-                        cal_rows.append((ds, 'kline'))
-                if cal_rows:
-                    cursor.executemany(
-                        "INSERT INTO trading_calendar (trade_date, source) "
-                        "VALUES (%s, %s) ON DUPLICATE KEY UPDATE "
-                        "source=VALUES(source), updated_at=CURRENT_TIMESTAMP",
-                        cal_rows)
-            except Exception as e:
-                logger.debug("同步交易日历失败: %s", e)
-            conn.commit()
-            logger.info("写入 %d 条 K 线数据: %s %s/%s",
-                        len(rows), code, exchange, asset_type)
-    except Exception as e:
-        logger.warning("写入 K 线数据失败: %s", e)
+    # 收盘前不写入当天 K 线：实时行情只用于内存分析，避免把未完成日线落库。
+    now = datetime.now()
+    if now.time() < datetime.strptime('15:00', '%H:%M').time():
+        today = now.strftime('%Y-%m-%d')
+        filtered = [row for row in rows if str(row[0])[:10] != today]
+        if len(filtered) != len(rows):
+            logger.info("盘中跳过 %s 的今日K线写库: %s", code, today)
+        rows = filtered
+        if not rows:
+            return
+    last_error = None
+    for attempt in range(5):
+        try:
+            with get_write_connection(force=force) as conn:
+                if conn is None:
+                    return
+
+                cursor = conn.cursor()
+                sql = """
+                    REPLACE INTO daily_kline
+                    (code, exchange, asset_type, trade_date, open, high, low, close,
+                     volume, amount, amplitude, change_pct, change_val, turnover_rate,
+                     adjust_type)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """
+                data = [(code, exchange, asset_type, *row, adjust_type) for row in rows]
+                cursor.executemany(sql, data)
+                try:
+                    cal_rows = []
+                    seen_dates = set()
+                    for row in rows:
+                        ds = str(row[0])[:10]
+                        if ds not in seen_dates:
+                            seen_dates.add(ds)
+                            cal_rows.append((ds, 'kline'))
+                    if cal_rows:
+                        cursor.executemany(
+                            "INSERT INTO trading_calendar (trade_date, source) "
+                            "VALUES (%s, %s) ON DUPLICATE KEY UPDATE "
+                            "source=VALUES(source), updated_at=CURRENT_TIMESTAMP",
+                            cal_rows)
+                except Exception as e:
+                    logger.debug("同步交易日历失败: %s", e)
+                conn.commit()
+                logger.info("写入 %d 条 K 线数据: %s %s/%s",
+                            len(rows), code, exchange, asset_type)
+                return
+        except Exception as e:
+            last_error = e
+            code_err = getattr(e, 'args', [None])[0]
+            if attempt < 4 and code_err in (1213, 1205):
+                logger.warning("写入 K 线遇到数据库锁冲突(%s)，第 %d 次重试: %s",
+                               code_err, attempt + 1, code)
+                time.sleep(min(3.0, 0.5 * (2 ** attempt)))
+                continue
+            break
+    logger.warning("写入 K 线数据失败: %s", last_error)
 
 
 def fetch_indicators(code: str, start_date: str, end_date: str,

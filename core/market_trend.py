@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_INDEX_CODE = '000852.SH'
 ADR_WINDOW = 10
-ADR_BULL_THRESHOLD = 1.2
+ADR_BULL_THRESHOLD = 1.3
 ADR_BEAR_THRESHOLD = 0.7
 ADX_TREND_THRESHOLD = 25
 
@@ -107,23 +107,22 @@ def _classify_trend_series(df, adr=None, use_adr=True):
         adr_series = _align_adr(adr, df.index)
 
     ma5 = pd.to_numeric(df.get('MA5'), errors='coerce') if 'MA5' in df.columns else None
+    ma20 = pd.to_numeric(df.get('MA20'), errors='coerce') if 'MA20' in df.columns else None
     ma60 = pd.to_numeric(df.get('MA60'), errors='coerce') if 'MA60' in df.columns else None
     adx = pd.to_numeric(df.get('ADX14'), errors='coerce') if 'ADX14' in df.columns else None
     plus_di = pd.to_numeric(df.get('PLUS_DI'), errors='coerce') if 'PLUS_DI' in df.columns else None
     minus_di = pd.to_numeric(df.get('MINUS_DI'), errors='coerce') if 'MINUS_DI' in df.columns else None
     close = pd.to_numeric(df.get('close'), errors='coerce') if 'close' in df.columns else None
-    if any(v is None for v in (ma5, ma60, adx, plus_di, minus_di, close)):
+    if any(v is None for v in (ma5, ma20, ma60, adx, plus_di, minus_di, close)):
         return pd.Series('震荡', index=df.index, dtype=object)
 
-    slope5 = close.rolling(5).apply(
-        lambda y: float(np.polyfit(np.arange(len(y)), y, 1)[0]), raw=True)
-
-    bull = (((close > ma5) & (ma5 > ma60) & (slope5 > 0))
-            | ((adx >= ADX_TREND_THRESHOLD) & (plus_di > minus_di)))
-    bear = (((close < ma5) & (ma5 < ma60) & (slope5 < 0))
+    ma_bull = ((close > ma5) & (ma5 > ma20) & (ma20 > ma60))
+    dmi_bull = ((adx >= ADX_TREND_THRESHOLD) & (plus_di > minus_di))
+    bull = ma_bull | dmi_bull
+    bear = (((close < ma5) & (ma5 < ma20) & (ma20 < ma60))
             | ((adx >= ADX_TREND_THRESHOLD) & (plus_di < minus_di)))
     if adr_series is not None:
-        bull = bull | (adr_series > ADR_BULL_THRESHOLD)
+        bull = ma_bull | dmi_bull | (adr_series > ADR_BULL_THRESHOLD)
         bear = bear | (adr_series < ADR_BEAR_THRESHOLD)
 
     states = pd.Series('震荡', index=df.index, dtype=object)
@@ -185,36 +184,43 @@ def format_market_trend_reason(trend):
         return str(trend.get('error'))
     state = str(trend.get('state') or '震荡')
     ma5 = trend.get('ma5')
+    ma20 = trend.get('ma20')
     ma60 = trend.get('ma60')
     close_val = trend.get('close')
-    slope5 = trend.get('slope5')
     adx, pdi, mdi = trend.get('adx'), trend.get('plus_di'), trend.get('minus_di')
     adr = trend.get('adr')
-    ma_up = (close_val is not None and ma5 is not None and ma60 is not None
-             and close_val > ma5 > ma60)
-    ma_down = (close_val is not None and ma5 is not None and ma60 is not None
-               and close_val < ma5 < ma60)
+    ma_up = (close_val is not None and ma5 is not None
+             and ma20 is not None and ma60 is not None
+             and close_val > ma5 > ma20 > ma60)
+    ma_down = (close_val is not None and ma5 is not None
+               and ma20 is not None and ma60 is not None
+               and close_val < ma5 < ma20 < ma60)
     dmi_up = adx is not None and pdi is not None and mdi is not None and adx >= 25 and pdi > mdi
     dmi_down = adx is not None and pdi is not None and mdi is not None and adx >= 25 and pdi < mdi
     adr_up = adr is not None and adr > ADR_BULL_THRESHOLD
     adr_down = adr is not None and adr < ADR_BEAR_THRESHOLD
     up_parts, down_parts = [], []
     if ma_up:
-        up_parts.append('close>MA5>MA60')
-    if slope5 is not None and slope5 > 0:
-        up_parts.append('slope5>0')
+        up_parts.append('close>MA5>MA20>MA60')
     if dmi_up:
         up_parts.append('ADX>=25且+DI>-DI')
     if adr_up:
-        up_parts.append('ADR10>1.2')
+        up_parts.append('ADR10>1.3')
     if ma_down:
-        down_parts.append('close<MA5<MA60')
-    if slope5 is not None and slope5 < 0:
-        down_parts.append('slope5<0')
+        down_parts.append('close<MA5<MA20<MA60')
     if dmi_down:
         down_parts.append('ADX>=25且+DI<-DI')
     if adr_down:
         down_parts.append('ADR10<0.7')
+
+    adr_text = None
+    if adr is not None and pd.notna(adr):
+        adr_text = f'ADR10={float(adr):.2f}'
+    if adr_text and any('ADR10' in p for p in up_parts + down_parts):
+        if state == '涨势':
+            up_parts.append(adr_text)
+        elif state == '跌势':
+            down_parts.append(adr_text)
 
     if state == '涨势':
         return '；'.join(up_parts) or '指数涨势条件成立'

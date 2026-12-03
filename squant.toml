@@ -49,11 +49,15 @@ ADX_CHECK = 0
 "买入信号MACD1" = 1
 "买入信号MACD2" = 1
 "买入信号ADX" = 1
+"买入信号TREND" = 0
+"买入信号KDJ" = 1
 "卖出信号BOLL1" = 1
 "卖出信号BOLL2" = 1
 "卖出信号MACD1" = 1
 "卖出信号MACD2" = 1
 "卖出信号ATR" = 1
+"卖出信号TREND" = 0
+"卖出信号KDJ" = 1
 
 [tool.stock-quant.limit]
 LIMIT_ST = 1

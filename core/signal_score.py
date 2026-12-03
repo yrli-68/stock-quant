@@ -118,9 +118,9 @@ def compute_signal_score(df, signals=None):
         prev_bar = bar.iloc[-2] if len(bar) > 1 and pd.notna(bar.iloc[-2]) else None
         prev2_bar = bar.iloc[-3] if len(bar) > 2 and pd.notna(bar.iloc[-3]) else None
         if prev_bar is not None and prev2_bar is not None:
-            if b > prev_bar > prev2_bar:
+            if b > 0 and b > prev_bar > prev2_bar:
                 parts[1] = 1
-            elif b < prev_bar < prev2_bar:
+            elif b < 0 and b < prev_bar < prev2_bar:
                 parts[1] = -1
 
     # 3 OBV
@@ -331,8 +331,8 @@ def compute_signal_score_series(df, signals=None):
     if bar is not None:
         prev = bar.shift(1)
         prev2 = bar.shift(2)
-        up = (bar > prev) & (prev > prev2)
-        down = (bar < prev) & (prev < prev2)
+        up = (bar > 0) & (bar > prev) & (prev > prev2)
+        down = (bar < 0) & (bar < prev) & (prev < prev2)
         p[up] = 1
         p[down & ~up] = -1
     parts.append(p)

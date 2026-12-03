@@ -840,7 +840,9 @@ class ChartGenerator:
             cols = [c for c in ('MACD_DIF', 'MACD_DEA', 'MACD_BAR') if c in df.columns]
             if not cols:
                 return None, None
-            vals = pd.concat([df[c] for c in cols], axis=1).to_numpy(dtype=float)
+            vals = np.column_stack([
+                pd.to_numeric(df[c], errors='coerce').to_numpy(dtype=float)
+                for c in cols])
             vals = vals[~pd.isna(vals).all(axis=1)]
             if vals.size == 0:
                 return None, None
@@ -851,7 +853,9 @@ class ChartGenerator:
             cols = [f'MA{p}' for p in (10, 30) if f'MA{p}' in df.columns]
             if not cols:
                 return None, None
-            vals = pd.concat([df[c] for c in cols], axis=1).to_numpy(dtype=float)
+            vals = np.column_stack([
+                pd.to_numeric(df[c], errors='coerce').to_numpy(dtype=float)
+                for c in cols])
             vals = vals[~pd.isna(vals).all(axis=1)]
             if vals.size == 0:
                 return None, None
@@ -862,7 +866,9 @@ class ChartGenerator:
             cols = [c for c in ('MA5', 'MA20') if c in df.columns]
             if not cols:
                 return None, None
-            vals = pd.concat([df[c] for c in cols], axis=1).to_numpy(dtype=float)
+            vals = np.column_stack([
+                pd.to_numeric(df[c], errors='coerce').to_numpy(dtype=float)
+                for c in cols])
             vals = vals[~pd.isna(vals).all(axis=1)]
             if vals.size == 0:
                 return None, None
@@ -873,7 +879,9 @@ class ChartGenerator:
             cols = [f'EMA{p}' for p in (10, 30) if f'EMA{p}' in df.columns]
             if not cols:
                 return None, None
-            vals = pd.concat([df[c] for c in cols], axis=1).to_numpy(dtype=float)
+            vals = np.column_stack([
+                pd.to_numeric(df[c], errors='coerce').to_numpy(dtype=float)
+                for c in cols])
             vals = vals[~pd.isna(vals).all(axis=1)]
             if vals.size == 0:
                 return None, None
@@ -884,7 +892,9 @@ class ChartGenerator:
             cols = [c for c in ('SAR', 'Close') if c in df.columns]
             if not cols:
                 return None, None
-            vals = pd.concat([df[c] for c in cols], axis=1).to_numpy(dtype=float)
+            vals = np.column_stack([
+                pd.to_numeric(df[c], errors='coerce').to_numpy(dtype=float)
+                for c in cols])
             vals = vals[~pd.isna(vals).all(axis=1)]
             if vals.size == 0:
                 return None, None
@@ -968,10 +978,51 @@ class ChartGenerator:
         except Exception:
             pass
 
+    def _apply_price_equity_split(self, axes, df, eq_series_list):
+        """把权益曲线放到K线主图上方，K线占下方约 60%，权益占上方约 1/3。"""
+        try:
+            price_lo = pd.to_numeric(df['Low'], errors='coerce')
+            price_hi = pd.to_numeric(df['High'], errors='coerce')
+            px_min = float(price_lo.min())
+            px_max = float(price_hi.max())
+            if not np.isfinite(px_min) or not np.isfinite(px_max):
+                return
+            if px_max <= px_min:
+                px_max = px_min + max(abs(px_min) * 0.02, 1.0)
+            k_lo, k_hi = 0.12, 0.72
+            k_span = (px_max - px_min) / (k_hi - k_lo)
+            k_ymin = px_min - k_lo * k_span
+            axes[0].set_ylim(k_ymin, k_ymin + k_span)
+
+            valid_list = []
+            for series in eq_series_list:
+                if series is None:
+                    continue
+                vals = pd.to_numeric(series, errors='coerce').dropna()
+                if len(vals):
+                    valid_list.append(vals)
+            if not valid_list:
+                return
+            eq_min = min(float(v.min()) for v in valid_list)
+            eq_max = max(float(v.max()) for v in valid_list)
+            e_lo, e_hi = 0.64, 0.97
+            span = max((eq_max - eq_min) / (e_hi - e_lo),
+                       abs(eq_min) * 0.05, 1.0) * 1.08
+            eq_lower = eq_min - e_lo * span
+            eq_ax = axes[1]
+            eq_ax.set_ylim(eq_lower, eq_lower + span)
+            eq_ax.set_zorder(axes[0].get_zorder() + 1)
+            eq_ax.patch.set_visible(False)
+            eq_ax.yaxis.set_major_formatter(
+                mticker.FuncFormatter(lambda x, _: f'{x / 10000:,.0f}'))
+            eq_ax.set_ylabel('权益(万)')
+        except Exception:
+            pass
+
     @_synchronized_plot
     def plot_signal_composite(self, df, signals, strategy_key='', title='买卖信号', save_path=None, equity_curve=None):
         """
-        K线主图（含 MA 曲线图例、买卖点标注）+ 策略指标子图 + 权益曲线子图（不含成交量/ADL）
+        K线主图（含 MA 曲线图例、买卖点标注）+ 策略指标子图；权益曲线叠加在K线主图上方（不含成交量/ADL）
 
         Parameters
         ----------
@@ -1037,13 +1088,13 @@ class ChartGenerator:
             panel_ratios.append(FACTOR_PANEL_RATIO)
             next_panel += 1
 
-        # 权益曲线子图（最后）
+        # 权益曲线叠加在K线主图上方（次坐标轴），不再单独占用子图
         eq_series = None
         if equity_curve is not None:
-            equity_panel = next_panel
             eq_series = equity_curve.reindex(df.index)
-            add_plots.append(mpf.make_addplot(eq_series, panel=equity_panel, color=COLOR_BLUE, width=1.1, ylabel='权益', secondary_y=False))
-            panel_ratios.append(1.5)
+            add_plots.append(mpf.make_addplot(
+                eq_series, panel=0, secondary_y=True, color=COLOR_BLUE,
+                width=1.3, ylabel='权益', label='权益'))
 
         mc = mpf.make_marketcolors(up=COLOR_UP, down=COLOR_DOWN, edge='inherit', wick='inherit',
                                    volume={'up': COLOR_UP, 'down': COLOR_DOWN}, alpha=0.9)
@@ -1067,6 +1118,9 @@ class ChartGenerator:
             buy_val, sell_val = self._indicator_marker_values(df, ind_type)
             self._reposition_signal_markers(axes, indicator_panel, buy_val, sell_val)
 
+        if eq_series is not None:
+            self._apply_price_equity_split(axes, df, [eq_series])
+
         # 标题
         # fig.text(0.5, 0.015, title, ha='center', va='top', fontsize=12, color=COLOR_DARK)
 
@@ -1086,22 +1140,26 @@ class ChartGenerator:
             if ind_ax.get_legend() is not None:
                 ind_ax.legend(loc='upper left', fontsize=8, framealpha=0.7, prop=FP_REGULAR)
 
-        # 权益子图起终点值标注
+        # 权益曲线起终点标注（万元）
         if eq_series is not None and len(eq_series) > 0:
-            eq_ax = axes[equity_panel * 2]
+            eq_ax = axes[1]
             first_idx = eq_series.first_valid_index()
             if first_idx is not None:
                 first_pos = df.index.get_loc(first_idx)
                 first_val = eq_series.loc[first_idx]
                 if pd.notna(first_val):
-                    eq_ax.annotate(f'{first_val:,.0f}', xy=(first_pos, first_val),
+                    eq_ax.annotate(f'{first_val / 10000:,.2f}万',
+                                   xy=(first_pos, first_val),
                                    xytext=(8, 8), textcoords='offset points',
-                                   fontsize=9, color=COLOR_BLUE, fontproperties=FP_REGULAR)
+                                   fontsize=9, color=COLOR_BLUE,
+                                   fontproperties=FP_REGULAR)
             last_val = eq_series.iloc[-1]
             if pd.notna(last_val):
-                eq_ax.annotate(f'{last_val:,.0f}', xy=(len(df) - 1, last_val),
-                                xytext=(-10, 8), textcoords='offset points',
-                                fontsize=9, color=COLOR_BLUE, fontproperties=FP_REGULAR)
+                eq_ax.annotate(f'{last_val / 10000:,.2f}万',
+                               xy=(len(df) - 1, last_val),
+                               xytext=(-10, 8), textcoords='offset points',
+                               fontsize=9, color=COLOR_BLUE,
+                               fontproperties=FP_REGULAR)
 
         # X轴：自适应月度刻度（YY-MM，自动间隔避免重叠）
         bottom_ax = axes[-2]
@@ -1428,12 +1486,11 @@ class ChartGenerator:
     @_synchronized_plot
     def plot_multi_strategy_composite(self, df, strategies_data, title='多策略信号图表', save_path=None):
         """
-        多策略综合图表：一个K线图，含各策略指标子图 + 汇总权益子图
+        多策略综合图表：一个K线图，含各策略指标子图 + 主图上方权益曲线
 
         结构（不含成交量/ADL 子图）:
-        - panel 0: K线（含 MA 曲线图例、买卖点标注）
+        - panel 0: K线（含 MA 曲线图例、买卖点标注）及上方权益曲线（次坐标轴）
         - panel 1..N: 各策略指标子图（ma1030/macd/rsi/kdj 等），买卖点标注在各自指标子图
-        - 最后一个 panel: 权益曲线汇总（每个策略一条曲线）
 
         Parameters
         ----------
@@ -1515,20 +1572,20 @@ class ChartGenerator:
             sell_mask = sell_mask | (s < 0)
         add_plots.extend(self._price_signal_addplots(df, buy_mask, sell_mask))
 
-        # 权益曲线汇总子图（每个策略一条曲线）
-        equity_panel = next_panel
+        # 权益曲线叠加在K线主图上方（次坐标轴），每个策略一条
         has_equity = False
+        eq_series_list = []
         for i, sd in enumerate(strategies_data):
             eq = sd.get('equity_curve')
             if eq is None:
                 continue
             eq_series = eq.reindex(df.index)
             color = STRATEGY_COLORS[i % len(STRATEGY_COLORS)]
-            add_plots.append(mpf.make_addplot(eq_series, panel=equity_panel, color=color, width=1.0,
-                                              label=sd.get('name', sd.get('key', '')), ylabel='权益', secondary_y=False))
+            add_plots.append(mpf.make_addplot(
+                eq_series, panel=0, secondary_y=True, color=color, width=1.0,
+                label=sd.get('name', sd.get('key', '')), ylabel='权益'))
+            eq_series_list.append(eq_series)
             has_equity = True
-        if has_equity:
-            panel_ratios.append(1.8)
 
         mc = mpf.make_marketcolors(up=COLOR_UP, down=COLOR_DOWN, edge='inherit', wick='inherit',
                                    volume={'up': COLOR_UP, 'down': COLOR_DOWN}, alpha=0.9)
@@ -1553,6 +1610,9 @@ class ChartGenerator:
             buy_val, sell_val = self._indicator_marker_values(df, ind_type)
             self._reposition_signal_markers(axes, panel, buy_val, sell_val)
 
+        if eq_series_list:
+            self._apply_price_equity_split(axes, df, eq_series_list)
+
         fig.suptitle(" \n"+title, y=0.97, fontsize=13, fontproperties=FP_BOLD)
 
         for ax in axes:
@@ -1567,11 +1627,12 @@ class ChartGenerator:
             if ind_ax.get_legend() is not None:
                 ind_ax.legend(loc='upper left', fontsize=8, framealpha=0.7, prop=FP_REGULAR)
 
-        # 权益子图图例
+        # 权益曲线图例
         if has_equity:
-            eq_ax = axes[equity_panel * 2]
+            eq_ax = axes[1]
             if eq_ax.get_legend() is not None:
-                eq_ax.legend(loc='upper left', fontsize=8, framealpha=0.7, prop=FP_REGULAR)
+                eq_ax.legend(loc='upper left', fontsize=8, framealpha=0.7,
+                             prop=FP_REGULAR)
 
         # X轴：自适应月度刻度（YY-MM，自动间隔避免重叠）
         bottom_ax = axes[-2]

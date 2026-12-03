@@ -47,10 +47,8 @@ def _resolve_project_root():
 PROJECT_ROOT = _resolve_project_root()
 MAIN_PATH = os.path.join(PROJECT_ROOT, 'main.py')
 DEFAULT_RUN_TIMES = ('0830', '1435')
-DEFAULT_ARGS = ('analyze -sf input/pool.txt -g boma '
-                '--maxdrawdown 5 --notify')
-SCAN_ARGS = ('scan', '-sf', 'input/pool.txt', '-g', 'boma',
-             '--notify')
+DEFAULT_ARGS = ('analyze -sf input/pool.txt -g boma --maxdrawdown 3 --limit --notify')
+SCAN_ARGS = ('scan', '--random', '--limit', '--maxdrawdown', '3', '-g', 'boma', '--notify')
 POLL_SECONDS = 20
 
 

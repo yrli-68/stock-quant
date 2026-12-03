@@ -620,7 +620,9 @@ class DataFetcher:
             return self._apply_in_memory_adjust(df_raw, raw_symbol, adjust)
 
         # 结束日期非当天：数据库原始K线优先 + 缺口补齐，再于内存复权
-        df_raw = self._get_a_stock_data_db_first(raw_symbol, start_date, end_date)
+        # 非当天查询也严格检查交易日缺口；否则数据库缺最近 1 天时不会补网络
+        df_raw = self._get_a_stock_data_db_first(
+            raw_symbol, start_date, end_date, gap_days=0)
         return self._apply_in_memory_adjust(df_raw, raw_symbol, adjust)
 
     def _get_today_realtime_bar(self, symbol: str) -> pd.DataFrame:
@@ -654,6 +656,87 @@ class DataFetcher:
         }
         logger.info("获取 %s 今日实时K线: price=%.3f", symbol, price)
         return pd.DataFrame([row])
+
+    def _get_today_realtime_index_bar(self, symbol: str) -> pd.DataFrame:
+        """获取今日指数实时行情并转换为单行原始 K 线（日期非今天则返回空）。"""
+        raw_symbol = self._normalize_a_stock_symbol(symbol)
+        today = datetime.now().date()
+
+        def _from_sina():
+            prefix = 'sz' if raw_symbol.startswith(('399', '899')) else 'sh'
+            sina_code = f'{prefix}{raw_symbol}'
+            url = f'https://hq.sinajs.cn/list={sina_code}'
+            headers = {**HEADERS, 'Referer': 'https://finance.sina.com.cn/'}
+            resp = self._session.get(url, headers=headers, timeout=10)
+            match = re.search(r'"([^"]+)"', resp.text)
+            if not match:
+                return None
+            parts = match.group(1).split(',')
+            if len(parts) < 32 or not parts[30] or not parts[31]:
+                return None
+            quote_date = datetime.strptime(
+                f'{parts[30]} {parts[31]}', '%Y-%m-%d %H:%M:%S').date()
+            if quote_date != today:
+                return None
+            price = float(parts[3]) if parts[3] else 0
+            if price <= 0:
+                return None
+            return {
+                'date': pd.Timestamp(quote_date),
+                'open': float(parts[1]) if parts[1] else price,
+                'high': float(parts[4]) if parts[4] else price,
+                'low': float(parts[5]) if parts[5] else price,
+                'close': price,
+                'volume': float(parts[8]) if parts[8] else 0,
+                'amount': float(parts[9]) if parts[9] else None,
+            }
+
+        def _from_eastmoney():
+            secid = f'0.{raw_symbol}' if raw_symbol.startswith(('399', '899')) else f'1.{raw_symbol}'
+            url = (
+                'https://push2.eastmoney.com/api/qt/stock/get?'
+                f'secid={secid}&fields=f43,f44,f45,f46,f47,f48,f57,f58,f60,f86'
+            )
+            resp = self._session.get(
+                url, timeout=10,
+                headers={'Referer': 'https://quote.eastmoney.com/'})
+            payload = resp.json()
+            data = payload.get('data') or {}
+            if not data:
+                return None
+            ts = data.get('f86')
+            try:
+                quote_date = datetime.fromtimestamp(int(ts)).date()
+            except Exception:
+                return None
+            if quote_date != today:
+                return None
+            price = float(data.get('f43') or 0) / 100.0
+            if price <= 0:
+                return None
+            return {
+                'date': pd.Timestamp(quote_date),
+                'open': float(data.get('f46') or 0) / 100.0 or price,
+                'high': float(data.get('f44') or 0) / 100.0 or price,
+                'low': float(data.get('f45') or 0) / 100.0 or price,
+                'close': price,
+                'volume': float(data.get('f47') or 0),
+                'amount': float(data.get('f48') or 0),
+            }
+
+        for source, loader in (('sina', _from_sina),
+                               ('eastmoney', _from_eastmoney)):
+            try:
+                row = loader()
+            except Exception as exc:
+                logger.warning("获取指数 %s 今日实时行情(%s)失败: %s",
+                               symbol, source, exc)
+                row = None
+            if row:
+                logger.info("获取指数 %s 今日实时K线(%s): price=%.3f",
+                            symbol, source, row['close'])
+                return pd.DataFrame([row])
+        return pd.DataFrame()
 
     def _apply_in_memory_adjust(
         self, df: pd.DataFrame, symbol: str, adjust: str = 'qfq'
@@ -1723,7 +1806,7 @@ class DataFetcher:
         start_date: str,
         end_date: str
     ) -> pd.DataFrame:
-        """获取指数数据：数据库优先，缺失时网络补齐并回写。"""
+        """获取指数数据：数据库优先，缺失时网络补齐；今日日线缺失时回退实时指数行情。"""
         start_date = self._normalize_date(start_date)
         end_date = self._normalize_date(end_date)
         today = datetime.now().strftime('%Y%m%d')
@@ -1737,15 +1820,25 @@ class DataFetcher:
                 if df_hist is not None and not df_hist.empty:
                     frames.append(df_hist)
             # 今日指数数据只参与内存计算，不回写
+            def _today_rows(frame):
+                if frame is None or frame.empty:
+                    return pd.DataFrame()
+                raw = frame.reset_index()
+                if 'date' not in raw.columns and 'index' in raw.columns:
+                    raw = raw.rename(columns={'index': 'date'})
+                if 'date' not in raw.columns:
+                    return pd.DataFrame()
+                raw = raw[pd.to_datetime(raw['date']).dt.strftime('%Y%m%d') == today]
+                return raw
+
             df_today = self._get_index_data_network(symbol, today, today)
-            if df_today is not None and not df_today.empty:
-                df_today_raw = df_today.reset_index()
-                if 'date' not in df_today_raw.columns and 'index' in df_today_raw.columns:
-                    df_today_raw = df_today_raw.rename(columns={'index': 'date'})
-                today_dt = pd.to_datetime(df_today_raw['date']).dt.strftime('%Y%m%d')
-                df_today_raw = df_today_raw[today_dt == today]
-                if not df_today_raw.empty:
-                    frames.append(df_today_raw)
+            df_today_raw = _today_rows(df_today)
+            if df_today_raw.empty:
+                # 日线接口盘中可能没有今日数据，或只返回上一交易日；回退实时指数行情
+                df_today_raw = _today_rows(
+                    self._get_today_realtime_index_bar(symbol))
+            if not df_today_raw.empty:
+                frames.append(df_today_raw)
             if frames:
                 df_raw = pd.concat(frames, ignore_index=True)
                 df_raw = df_raw.drop_duplicates(subset=['date'], keep='last')
@@ -1754,7 +1847,8 @@ class DataFetcher:
                 df_raw = pd.DataFrame()
             return self._standardize_dataframe(df_raw)
 
-        df_raw = self._get_index_data_db_first(symbol, start_date, end_date)
+        # 非当天查询也应按交易日检查缺口；否则数据库缺最近 1 天时不会补网络
+        df_raw = self._get_index_data_db_first(symbol, start_date, end_date, gap_days=0)
         return self._standardize_dataframe(df_raw)
 
     def _get_index_data_db_first(self, symbol: str, start_date: str,
