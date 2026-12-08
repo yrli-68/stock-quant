@@ -25,6 +25,23 @@ CREATE TABLE stocks (
     PRIMARY KEY (code, exchange, asset_type)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+-- 1.0 行情快照缓存（名称/总市值/PE/现价，减少网络股票列表请求）
+CREATE TABLE IF NOT EXISTS instrument_snapshots (
+    code        VARCHAR(10) NOT NULL,
+    exchange    VARCHAR(8)  NOT NULL DEFAULT '',
+    asset_type  ENUM('stock', 'index', 'etf', 'fund', 'bond')
+                NOT NULL DEFAULT 'stock',
+    name        VARCHAR(50),
+    mktcap      DOUBLE COMMENT '总市值，单位万元',
+    pe          DOUBLE,
+    price       DOUBLE,
+    source      VARCHAR(20) DEFAULT 'network',
+    updated_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (code, exchange, asset_type),
+    KEY idx_instrument_snapshots_updated (updated_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 -- 1.1 交易日历（网络/行情回写）
 CREATE TABLE IF NOT EXISTS trading_calendar (
     trade_date    DATE NOT NULL,
@@ -76,6 +93,23 @@ CREATE TABLE adjust_events (
     created_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     UNIQUE KEY uk_ex_div (code, exchange, asset_type, ex_date),
     INDEX idx_ex_div_date (ex_date, asset_type)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 3.1 复权因子缓存（新浪 qfq/hfq 因子节点）
+CREATE TABLE IF NOT EXISTS adjust_factors (
+    code        VARCHAR(10) NOT NULL,
+    exchange    VARCHAR(8)  NOT NULL DEFAULT '',
+    asset_type  ENUM('stock', 'index', 'etf', 'fund', 'bond')
+                NOT NULL DEFAULT 'stock',
+    adjust_type VARCHAR(10) NOT NULL DEFAULT 'qfq',
+    factor_date DATE NOT NULL,
+    adj_factor  DOUBLE NOT NULL,
+    source      VARCHAR(20) DEFAULT 'sina',
+    created_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (code, exchange, asset_type, adjust_type, factor_date),
+    KEY idx_adjust_factors_updated (updated_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- 4. 技术指标 (每日；指标依赖复权价格，必须带 adjust_type)

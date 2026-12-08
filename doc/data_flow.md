@@ -63,7 +63,8 @@ flowchart LR
 
 - `input/pool.txt` 每行格式为 `代码 名称`，也兼容纯代码、空格/逗号/制表符分隔。
 - `_read_symbols_file()` 只提取 6 位股票代码，忽略名称，因此带名称的池文件不会影响后续分析。
-- `analyze` 对非纯数字输入调用 `_resolve_symbol()`，通过新浪 suggest / 实时行情解析代码和名称。
+- `analyze` 解析代码名称时优先读数据库 `stocks` / `instrument_snapshots`，命中后不再访问网络；未命中才通过新浪 suggest / 实时行情解析，并写回数据库。
+- `_ensure_symbol_cap_map()` 优先读 `instrument_snapshots` 的市值/名称/PE/现价；缺失时才获取网络股票列表并写回快照。
 - `poolmgr.py` 在 `-add` / `-addf` 时通过新浪行情补全名称，并写回 `代码 名称`。
 
 ### 2.3 配置
@@ -150,7 +151,7 @@ flowchart LR
 
 - `daily_kline.adjust_type` 主流程固定为 `'raw'`；
 - 前复权/后复权在内存中完成；
-- 复权因子来自新浪 `_get_sina_adjust_factor()`；
+- 复权因子优先读数据库 `adjust_factors`；缓存更新时间早于分析结束日时，才从新浪 `_get_sina_adjust_factor()` 刷新并写回数据库；
 - 使用 `pandas.merge_asof(..., direction='backward')` 为每个交易日匹配最近一次除权因子。
 
 公式：
@@ -160,7 +161,7 @@ flowchart LR
 后复权 hfq: 复权价 = 原始价 × 后复权因子
 ```
 
-复权因子获取失败时记录告警，返回原始价格（`attrs['adjust']='raw'`），不写入数据库。
+复权因子获取失败时优先使用数据库旧缓存；仍无缓存则记录告警，返回原始价格（`attrs['adjust']='raw'`）。
 
 `adjust_events` 表保存除权除息事件（现金分红、送转股、方案描述等），用于查询分红送配历史，不直接作为复权因子来源。
 

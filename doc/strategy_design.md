@@ -32,34 +32,35 @@
 > **BOLL ADX 买入过滤（`ADX_CHECK`）**：`ADX_CHECK=1` 时，BOLL 的买入信号附加
 > 「当日 `ADX > 20`」条件；`ADX_CHECK=0` 时不检查 ADX。
 >
-### 0.1.1 每日信号综合打分（`--verbose`）
+### 0.1.1 每日信号综合打分
 
-`analyze` / `scan` 开启 `--verbose` 时，对股票最新交易日信号额外计算 10 指标综合打分。该评分不参与买卖信号生成。
+`analyze` / `scan` 总是对股票最新交易日信号计算 10 指标综合打分并输出。该评分不参与买卖信号生成。
 
 每个指标独立取 `-1 / 0 / +1`：
 
 | # | 指标 | +1 条件 | -1 条件 | 0 条件 |
 |---|------|---------|---------|--------|
-| 1 | DMI | `ADX14>=20` 且 `+DI>-DI` | `ADX14>=20` 且 `+DI<-DI` | `ADX14<20` |
-| 2 | MACD | `BAR>0` 且 `BAR > BAR.shift(1) > BAR.shift(2)` | `BAR<0` 且 `BAR < BAR.shift(1) < BAR.shift(2)` | 其余 |
+| 1 | DMI | `ADX14>=20` 且 (`+DI>-DI` 或 (`+DI>+DI[1]>+DI[2]` 且 `(-DI-+DI)<20`)) | `ADX14>=20` 且 (`+DI<-DI` 或 (`+DI<+DI[1]<+DI[2]` 且 `(+DI--DI)<20`)) | 其余 |
+| 2 | MACD | `BAR > BAR.shift(1) > BAR.shift(2)` | `BAR < BAR.shift(1) < BAR.shift(2)` | 其余 |
 | 3 | OBV | `OBV>OBV_MA5>OBV_MA10` 且 `close>price_MA5>price_MA10` | `OBV<OBV_MA5<OBV_MA10` 且 `close<price_MA5<price_MA10` | 其余 |
 | 4 | BIAS20 | `-3% <= BIAS20 <= 6%` | `BIAS20>8%` | 其余 |
 | 5 | RSI | `(RSI14<40 且 RSI金叉) 或 RSI14<30` | `(RSI14>60 且 RSI死叉) 或 RSI14>70` | 其余 |
 | 6 | BOLL | `close.shift(1)<=LOWER`，或最近5日最大 `close<UPPER` 且 `UPPER>close>MIDDLE` | `close.shift(1)>=UPPER`，或最近5日最小 `close>LOWER` 且 `MIDDLE>close>LOWER` | 其余 |
 | 7 | WR | 正向 `WR>80`（超卖） | 正向 `WR<20`（超买） | 其余 |
 | 8 | ATR持仓 | 浮盈且距 ATR 止损超过 1 个 ATR | 距止损不足 0.5 个 ATR，或浮亏<=-5% | 其余或无持仓 |
-| 9 | KDJ | `K<20` 或 `J<0` | `D>80` 或 `J>100` | 其余 |
+| 9 | KDJ | `D<20` 且 `J<0` | `D>80` 且 `J>100` | 其余 |
 | 10 | SAR | `close>SAR` 且 `MA5>MA10` | `close<SAR` 且 `MA5<MA10` | 其余 |
 
 补充口径：
 
 - `OBV_MA5` / `OBV_MA10` 为 OBV 的 5 / 10 日均值；`price_MA5` / `price_MA10` 为收盘价的 5 / 10 日均值。
-- MACD 柱连续 2 根放大且为正柱指 `BAR>0` 且 `BAR > BAR.shift(1) > BAR.shift(2)`；连续 2 根缩短且为负柱指 `BAR<0` 且 `BAR < BAR.shift(1) < BAR.shift(2)`。
+- DMI 评分中的 `+DI[1]` / `+DI[2]` 分别为前一/前二交易日的 `+DI`。
+- MACD 柱连续 2 根放大指 `BAR > BAR.shift(1) > BAR.shift(2)`；连续 2 根缩短指 `BAR < BAR.shift(1) < BAR.shift(2)`。
 - BOLL 的“最近5日”包含当前交易日；`LOWER/MIDDLE/UPPER` 为当日布林带下轨/中轨/上轨。
 - RSI 金叉/死叉按 `RSI6` 上穿/下穿 `RSI12` 判断，即 `RSI6.shift(1) <= RSI12.shift(1)` 且 `RSI6 > RSI12` 为金叉，反向为死叉。
 - ATR 持仓分数用当日组合买入/卖出信号模拟持仓：任一卖出优先，否则任一买入；未持仓时 ATR 分量记 0。
 - 内部 `WR14` 为 `-100~0` 方向，正向 WR = `-WR14`，范围 `0~100`；缺少 `WR14` 时用 `calc_wr(df, 14)` 现算。
-- KDJ 读取 `KDJ_K` / `KDJ_D` / `KDJ_J`（`add_all_indicators` 已计算），`K<20 或 J<0` 记 +1，`D>80 或 J>100` 记 -1。
+- KDJ 读取 `KDJ_D` / `KDJ_J`（`add_all_indicators` 已计算），`D<20 且 J<0` 记 +1，`D>80 且 J>100` 记 -1。
 - SAR 读取 `SAR` / `MA5` / `MA10`（`add_all_indicators` 已计算），`close>SAR 且 MA5>MA10` 记 +1，`close<SAR 且 MA5<MA10` 记 -1。
 - 输出格式：
 
@@ -70,13 +71,29 @@
 - 最前面为 10 项合计分值；
 - 括号内按 DMI、MACD、OBV、BIAS、RSI、BOLL、WR、ATR、KDJ、SAR 顺序输出，`+` 为 +1，`-` 为 -1，`0` 为 0。
 
-实现：`core/signal_score.py:compute_signal_score()`；仅在 `--verbose` 下加入 analyze 最新信号表和 scan 结果表。
+实现：`core/signal_score.py:compute_signal_score()`；始终加入 analyze 最新信号表和 scan 结果表。
 
 analyze 最新信号表后会附备注 `综合打分排位：DMI|MACD|OBV|BIAS| RSI|BOLL|WR|ATR| KDJ|SAR`，说明“综合打分”括号内各位置的指标顺序。
 
-当没有买入/卖出信号时，analyze（`--verbose`）还会额外列示观望股票中综合打分最高和最低的各 3 只；scan（`--verbose`）仍列示最高和最低的各 1 只。
+当没有买入/卖出信号时，analyze 会列示观望股票中综合打分最高和最低的各 3 只；scan 在 `--verbose` 下列示最高和最低的各 1 只。
 
 钉钉通知（`--notify`）在标题行之后增加大盘趋势行，如 `沪深300：跌势；中证1000：涨势`（直接显示 涨势/跌势/震荡）。
+
+### 0.1.2 信号质量表（`--verbose`）
+
+`analyze` / `backtest` 开启 `--verbose` 时，HTML 报告增加「信号质量表」，按策略分表展示全部非观望信号：
+
+| 栏目 | 说明 |
+|---|---|
+| 日期 | 信号发生交易日 |
+| 股票代码 | 标的代码 |
+| 收盘价 | 信号日收盘价 |
+| 信号 | `买入` 或 `卖出` |
+| 5日涨幅 | `(信号后第5个交易日收盘价 / 信号日收盘价 - 1) × 100%`；未来交易日不足5日显示 `N/A` |
+| 信号质量 | 好：5日涨幅 > 2%；差：5日涨幅 < -2%；中：-2% ~ 2%（含边界）；无法计算为 `N/A` |
+| 信号原因 | 该买入/卖出信号的具体原因，BOMA 输出信号编号，如 `买入信号BOLL/MACD1` |
+
+未开启 `--verbose` 时不输出该表；`--notify` 不会单独触发该表。
 
 ### 0.2 策略分类总览
 
@@ -221,7 +238,7 @@ analyze 最新信号表后会附备注 `综合打分排位：DMI|MACD|OBV|BIAS| 
 | 最新趋势分析 | `core/market_trend.py:analyze_market_trend()` |
 | 涨跌家数读取 | `core/db.py:fetch_market_breadth_counts()` |
 | 屏幕/HTML 显示 | `main.py:_format_market_trend()` / `_print_market_trend()` / `_market_trend_html()` |
-| 大盘趋势买卖控制 | `main.py:_apply_market_regime_to_signals()`（跌势禁买） |
+| 大盘趋势买卖控制 | BOMA 全局买入黑名单；其他策略 `main.py:_apply_market_regime_to_signals()`（跌势禁买） |
 | `--maxdrawdown` | `main.py:_set_maxdrawdown()` / `_build_strategy_instance()` |
 | onestock 买卖行为 | `main.py:_run_onestock_backtest()` |
 | 趋势指数配置 | `squant.toml` → `market_trend_index` |
@@ -246,7 +263,12 @@ analyze 最新信号表后会附备注 `综合打分排位：DMI|MACD|OBV|BIAS| 
 |------|----------|------|-----------|
 | `-g, --strategy` | analyze / scan / backtest | 选择策略（逗号分隔，`all` 展开为内置选择集） | 默认 `boma` |
 | `--maxdrawdown [ratio]` | analyze / scan / backtest / compare | ATR 动态止损：`stop=max(前一日stop, close-ratio*ATR14)` | 默认 `2`，始终启用；倍数按大盘状态调整：涨势 ×1.2、跌势 ×0.8、震荡 ×1.0 |
-| `--limit` | analyze / scan / backtest | 限制买入：ST、当前价≥一年前价×`LIMIT_PRICE`、当前 PE<0 或≥一年前正 PE×`LIMIT_PE`、总市值<`LIMIT_CAPITAL` 亿元 | 默认关闭；阈值见 `[tool.stock-quant.limit]` |
+| `--limit [MASK]` | analyze / scan / backtest | 限制买入四位掩码，顺序：ST、PE、价格、总市值；1 启用、0 关闭；仅输入 `--limit` 等价于 `--limit 1111` | 默认关闭；阈值见 `[tool.stock-quant.limit]` |
+| `-b, --buy-date` | analyze | 指定日期若未持仓，则强制产生买入信号并进入持仓 | 格式 `YYYYMMDD`；默认不强制 |
+| `--switch s1s2s3s4s5s6` | analyze / scan / backtest / compare | 条件组开关：买白/买黑/卖白/卖黑/全局买黑/全局卖黑；1启用，0停用 | 默认 `111111` |
+| `--verbose` | analyze / backtest | HTML 报告增加信号质量表；analyze 的综合打分始终输出 | 默认关闭 |
+| `--swbuy MASK` | analyze / scan / backtest / compare | BOMA 买入信号位置开关，顺序：BOLL、MACD1、MACD2、ADX、TREND、KDJ；1启用、0失能 | 默认读取 `[tool.stock-quant.boma]`；优先于配置；超出信号数的位忽略 |
+| `--swsell MASK` | analyze / scan / backtest / compare | BOMA 卖出信号位置开关，顺序：BOLL1、BOLL2、MACD1、MACD2、ATR、TREND、KDJ；1启用、0失能 | 默认读取 `[tool.stock-quant.boma]`；优先于配置；超出信号数的位忽略 |
 | `-n, --num-positions` | backtest | 同时持有的最大股票数 N | 默认 `1` |
 | `--fixcapital` | backtest | 每笔买入金额固定为 `初始资金/N`；现金不足仍买入，现金可为负 | 默认关闭 |
 | `-c, --capital` | analyze / scan / backtest / compare | 初始资金（万元） | 默认 `100` |
@@ -255,18 +277,20 @@ analyze 最新信号表后会附备注 `综合打分排位：DMI|MACD|OBV|BIAS| 
 **配置开关**
 
 - `[tool.stock-quant.boma]`：为 BOMA 的每个买卖信号单独设置开关（`1` 启用、`0` 忽略）；未配置默认启用。
-- `[tool.stock-quant.limit]`：`LIMIT_ST`（1/0）、`LIMIT_PRICE`、`LIMIT_PE`、`LIMIT_CAPITAL`（亿元）。
+- `--swbuy` / `--swsell`：按位置覆盖上面的配置；未覆盖的位置继续读取 `[tool.stock-quant.boma]`，未提供掩码时完全按配置执行。
+- `[tool.stock-quant.limit]`：`LIMIT_PRICE`、`LIMIT_PE`、`LIMIT_CAPITAL`（亿元）；ST 是否启用由掩码第 1 位控制。
 - `[tool.stock-quant.thresholds]`：RSI/PE/ADX 等策略阈值。
 
 **组合关系**
 
-- 买入侧：`-g` 选策略 → BOMA 配置开关筛选信号 → 跌势禁买 → `--limit` 个股禁买 → 资金/持仓规则（`-n`、`--fixcapital`、`-c`）。
+- 买入侧：`-g` 选策略 → BOMA 配置开关筛选信号 → BOMA 全局买入黑名单 → `--limit` 个股禁买 → `-b` 强制买点 → 资金/持仓规则（`-n`、`--fixcapital`、`-c`）。
 - 卖出侧：策略自身卖出信号 + `--maxdrawdown` 的 ATR 动态止损。
 
 **backtest 选股顺序**
 
 - 先按 `-g` 的策略顺序；
-- 同一策略内，对当日有买入信号的股票按“综合打分”从高到低排序，优先买入最高分；
+- 同一策略内，先优先选择个股趋势为 `涨势` 的股票；
+- 个股趋势相同（同为涨势或同为非涨势）时，再按“综合打分”从高到低排序；
 - 综合打分相同则按股票池顺序（`-sf` 文件顺序 / `-s` 顺序 / `--random` 随机顺序）；
 - 当日卖出后空出的仓位可立即再次买入符合条件的股票。
 
@@ -435,9 +459,9 @@ ETF 专用模式下 `macd1` 同样使用该默认参数。
 
 | 信号 | 条件 |
 |:---:|---|
-| 买入信号BOLL | `BOLL下轨反弹`；白名单（需满足≥2/4）：`MACD红柱` OR `绿柱缩短1根`、`RSI6>RSI12`、`close>MA5`、`(UPPER-UPPER[1])>=(MIDDLE-MIDDLE[1])`；黑名单：`ADX14>30` AND `MA20<MA20[1]` AND `(MA20[1]-MA20)>(MA20[2]-MA20[1])` |
-| 买入信号MACD1 | `MACD金叉` AND `DIF>=0`；白名单（需满足≥2/3）：`大盘趋势=涨势`、`ADX14>20` AND `+DI>-DI`、`close>MA5` |
-| 买入信号MACD2 | `MACD金叉` AND `DIF<0` AND `RSI14<40` AND `-10%<BIAS20<0` AND `ADX14<25` AND `当日成交量>5日均量` (弱势下抄底反转)|
+| 买入信号BOLL | `BOLL下轨反弹`；白名单（需满足≥2/4）：`MACD_BAR>MACD_BAR[1]`、`close>MA5`、`ADX14>20 AND +DI>-DI`、`DIF>0`；黑名单：`ADX14>30` AND `MA20<MA20[1]` AND `(MA20[1]-MA20)>(MA20[2]-MA20[1])` |
+| 买入信号MACD1 | `MACD金叉` AND `DIF>=0`；白名单（需满足≥1/2）：`ADX14>20` AND `+DI>-DI`、`close>MA5`；黑名单：`ADX14<20` |
+| 买入信号MACD2 | `MACD[1]金叉` AND `DIF[1]<0`；白名单（需满足≥2/3）：`BAR>BAR[1]>BAR[2]`、`成交量>5日均量`、`ADX14>20 AND -DI下行 AND +DI上行`；黑名单：`close<MA10`、`ADX14<20` |
 | 买入信号ADX | `ADX14>25` AND `+DI上穿-DI` AND `ADXR>ADX` AND `close>MA5` |
 | 买入信号TREND | `个股趋势进入涨势` AND (`大盘趋势=涨势` AND `ADXR<=ADX` AND `close<BOLL上轨` AND `RSI14<80`) |
 | 买入信号KDJ | `KDJ金叉` AND `K<20`；白名单（需满足≥2/3）：`close>MA5`、`MACD柱加大`、`close贴近BOLL下轨` |
@@ -453,6 +477,37 @@ ETF 专用模式下 `macd1` 同样使用该默认参数。
 | 观望 `0` | 其余 |
 
 
+**信号与持仓**
+
+BOMA 的买入/卖出条件按交易日独立计算，不依赖当前是否持仓；因此空仓时也可能出现卖出信号，持仓时也可能出现买入信号。实际回测/交易执行时再由持仓状态决定：
+
+- 空仓：只执行买入，忽略卖出；
+- 持仓：只执行卖出，忽略买入；
+- ATR 移动止损/最大回撤退出属于持仓期风险规则，只在持仓时生效。
+
+**全局买入黑名单（BOMA）**
+
+任一条件满足时，禁止所有 BOMA 买入信号：
+
+| 编号 | 条件 |
+|:---:|---|
+| 1 | `KDJ_D>80` AND `KDJ_J>100` |
+| 2 | `RSI14>80` |
+| 3 | `close>BOLL_UPPER` |
+| 4 | `沪深300趋势=跌势` AND `中证1000趋势=跌势` AND `个股趋势=跌势` |
+| 5 | `综合评分<1` |
+
+后续可继续向全局买入黑名单追加条件。
+
+**全局卖出黑名单（BOMA）**
+
+任一条件满足时，禁止所有 BOMA 卖出信号（包括 ATR 风险退出）：
+
+| 编号 | 条件 |
+|:---:|---|
+| 1 | `综合评分>3` |
+| 2 | `沪深300趋势=涨势` AND `中证1000趋势=涨势` AND `个股趋势=涨势` |
+
 **信号条件结构**
 
 每个买入/卖出信号按三部分评估：
@@ -461,16 +516,9 @@ ETF 专用模式下 `macd1` 同样使用该默认参数。
 - **白名单**：增强确认条件，需满足至少一半（向上取整）的条件；为空表示不额外限制；
 - **黑名单**：排除条件，任意一个满足即阻止该信号；为空表示不排除。
 
-当前买入信号BOLL 已配置 4 项白名单（需满足≥2项）和黑名单；买入信号MACD1 已配置 3 项白名单；买入/卖出信号KDJ 已配置 3 项白名单，均需至少满足其中 2 项；其余信号的白名单和黑名单均为空。
+当前买入信号BOLL 已配置 4 项白名单（需满足≥2项）和黑名单；买入信号MACD1 已配置 2 项白名单和黑名单；买入信号MACD2 已配置 3 项白名单和黑名单；买入/卖出信号KDJ 已配置 3 项白名单，均需至少满足其中 2 项；其余信号的白名单和黑名单均为空。
 
-**趋势覆盖规则（始终生效，优先于个股原始信号）**
-
-| 大盘趋势 | 个股趋势 | 处理 |
-|:---:|:---:|---|
-| 跌势 | 跌势 | 不再强制卖出；仅当大盘和个股同时进入跌势时由 `卖出信号TREND` 触发 |
-| 涨势 | 涨势 | **忽略个股卖出信号**（持有/观望） |
-| 任一为跌势 | — | **忽略个股买入信号**（观望） |
-
+BOMA 不再使用趋势覆盖规则；大盘跌势由全局买入黑名单阻止，个股趋势不再单独屏蔽买入或卖出。
 
 指标定义：
 
@@ -502,7 +550,7 @@ ETF 专用模式下 `macd1` 同样使用该默认参数。
 
 **参数：** `boll_period=20`、`boll_std=2`、`macd_fast=12`、`macd_slow=26`、`macd_signal=9`。
 
-**配置开关：** `squant.toml` 的 `[tool.stock-quant.boma]` 可为每个信号单独设置开关（键需加引号），`1`=启用、`0`=关闭，缺省启用：
+**配置开关：** `squant.toml` 的 `[tool.stock-quant.boma]` 可为每个信号单独设置开关（键需加引号），`1`=启用、`0`=关闭，缺省启用。命令行 `--swbuy` / `--swsell` 按位置覆盖对应配置，优先级更高。买入位置顺序为 BOLL、MACD1、MACD2、ADX、TREND、KDJ；卖出位置顺序为 BOLL1、BOLL2、MACD1、MACD2、ATR、TREND、KDJ。
 ```toml
 [tool.stock-quant.boma]
 "买入信号BOLL" = 1

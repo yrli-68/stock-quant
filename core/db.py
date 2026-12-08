@@ -232,7 +232,7 @@ def _load_db_config():
 
 
 @contextmanager
-def _open_connection():
+def _open_connection(read_timeout: int = 20):
     """建立数据库连接（不含模式判断）"""
     if _DB_AVAILABLE is False:
         yield None
@@ -255,7 +255,7 @@ def _open_connection():
 
     conn = None
     try:
-        conn = pymysql.connect(**cfg, connect_timeout=5, read_timeout=20, write_timeout=10)
+        conn = pymysql.connect(**cfg, connect_timeout=5, read_timeout=read_timeout, write_timeout=10)
     except Exception as e:
         globals()['_DB_AVAILABLE'] = False
         logger.warning("数据库连接失败，后续数据将从网络获取: %s", e)
@@ -273,7 +273,7 @@ def _open_connection():
 
 
 @contextmanager
-def get_connection(force: bool = False):
+def get_connection(force: bool = False, read_timeout: int = 20):
     """获取读数据库连接 (上下文管理器)
 
     Args:
@@ -284,7 +284,7 @@ def get_connection(force: bool = False):
         # 模式 0/2：不从数据库读取缓存
         yield None
         return
-    with _open_connection() as conn:
+    with _open_connection(read_timeout=read_timeout) as conn:
         yield conn
 
 
@@ -1041,11 +1041,11 @@ def fetch_stock_info(code: str, exchange: str = None,
 
 def store_stock_info(code: str, name: str, market: str = '',
                      exchange: str = None, asset_type: str = 'stock',
-                     listed_date=None):
+                     listed_date=None, force: bool = False):
     """写入/更新资产基本信息"""
     code, exchange, asset_type = normalize_instrument(code, exchange, asset_type)
     try:
-        with get_write_connection() as conn:
+        with get_write_connection(force=force) as conn:
             if conn is None:
                 return
             cursor = conn.cursor()
@@ -1054,8 +1054,8 @@ def store_stock_info(code: str, name: str, market: str = '',
                     (code, exchange, asset_type, name, market, listed_date)
                 VALUES (%s, %s, %s, %s, %s, %s)
                 ON DUPLICATE KEY UPDATE
-                    name = VALUES(name),
-                    market = VALUES(market),
+                    name = COALESCE(VALUES(name), name),
+                    market = COALESCE(VALUES(market), market),
                     listed_date = COALESCE(VALUES(listed_date), listed_date),
                     updated_at = CURRENT_TIMESTAMP
             """, (code, exchange, asset_type, name, market, listed_date))
@@ -1063,6 +1063,213 @@ def store_stock_info(code: str, name: str, market: str = '',
             logger.info("写入资产信息: %s %s/%s %s", code, exchange, asset_type, name)
     except Exception as e:
         logger.warning("写入股票信息失败: %s", e)
+
+
+_INSTRUMENT_SNAPSHOTS_DDL = """
+CREATE TABLE IF NOT EXISTS instrument_snapshots (
+    code        VARCHAR(10) NOT NULL,
+    exchange    VARCHAR(8)  NOT NULL DEFAULT '',
+    asset_type  ENUM('stock', 'index', 'etf', 'fund', 'bond')
+                NOT NULL DEFAULT 'stock',
+    name        VARCHAR(50),
+    mktcap      DOUBLE COMMENT '总市值，单位万元',
+    pe          DOUBLE,
+    price       DOUBLE,
+    source      VARCHAR(20) DEFAULT 'network',
+    updated_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (code, exchange, asset_type),
+    KEY idx_instrument_snapshots_updated (updated_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+"""
+
+_ADJUST_FACTORS_DDL = """
+CREATE TABLE IF NOT EXISTS adjust_factors (
+    code        VARCHAR(10) NOT NULL,
+    exchange    VARCHAR(8)  NOT NULL DEFAULT '',
+    asset_type  ENUM('stock', 'index', 'etf', 'fund', 'bond')
+                NOT NULL DEFAULT 'stock',
+    adjust_type VARCHAR(10) NOT NULL DEFAULT 'qfq',
+    factor_date DATE NOT NULL,
+    adj_factor  DOUBLE NOT NULL,
+    source      VARCHAR(20) DEFAULT 'sina',
+    created_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (code, exchange, asset_type, adjust_type, factor_date),
+    KEY idx_adjust_factors_updated (updated_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+"""
+
+
+_CACHE_TABLES_READY = False
+
+
+def _ensure_cache_tables(cursor):
+    global _CACHE_TABLES_READY
+    if _CACHE_TABLES_READY:
+        return
+    ok = True
+    for ddl in (_INSTRUMENT_SNAPSHOTS_DDL, _ADJUST_FACTORS_DDL):
+        try:
+            cursor.execute(ddl)
+        except Exception as e:
+            ok = False
+            logger.debug("惰性创建缓存表失败: %s", e)
+    if ok:
+        _CACHE_TABLES_READY = True
+
+
+def fetch_instrument_snapshots(codes=None, force: bool = True) -> list:
+    """读取股票名称/总市值/PE/价格快照（用于减少网络股票列表请求）。"""
+    params = []
+    where = ''
+    if codes:
+        norm = []
+        for code in codes:
+            try:
+                norm.append(normalize_instrument(code)[0])
+            except Exception:
+                continue
+        norm = list(dict.fromkeys(norm))
+        if norm:
+            where = 'WHERE code IN (' + ','.join(['%s'] * len(norm)) + ')'
+            params.extend(norm)
+    sql = f"""SELECT code, exchange, asset_type, name, mktcap, pe,
+                     price, updated_at
+              FROM instrument_snapshots
+              {where}"""
+    try:
+        with get_connection(force=force) as conn:
+            if conn is None:
+                return []
+            cursor = conn.cursor()
+            cursor.execute(sql, params)
+            rows = cursor.fetchall()
+        return [{
+            'code': r[0], 'exchange': r[1], 'asset_type': r[2],
+            'name': r[3], 'mktcap': r[4], 'pe': r[5],
+            'price': r[6], 'updated_at': r[7],
+        } for r in rows]
+    except Exception as e:
+        logger.debug("读取行情快照缓存失败: %s", e)
+        return []
+
+
+def store_instrument_snapshots(rows, source: str = 'network',
+                               force: bool = True) -> int:
+    """写入股票名称/总市值/PE/价格快照。"""
+    if not rows:
+        return 0
+    data = []
+    for row in rows:
+        try:
+            code, exchange, asset_type, name, mktcap, pe, price = row
+            code, exchange, asset_type = normalize_instrument(
+                code, exchange, asset_type)
+            data.append((code, exchange, asset_type, name or None,
+                         mktcap, pe, price, source))
+        except Exception:
+            continue
+    if not data:
+        return 0
+    try:
+        with get_write_connection(force=force) as conn:
+            if conn is None:
+                return 0
+            cursor = conn.cursor()
+            _ensure_cache_tables(cursor)
+            cursor.executemany("""
+                INSERT INTO instrument_snapshots
+                    (code, exchange, asset_type, name, mktcap, pe, price, source)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                ON DUPLICATE KEY UPDATE
+                    name = COALESCE(VALUES(name), name),
+                    mktcap = COALESCE(VALUES(mktcap), mktcap),
+                    pe = COALESCE(VALUES(pe), pe),
+                    price = COALESCE(VALUES(price), price),
+                    source = VALUES(source),
+                    updated_at = CURRENT_TIMESTAMP
+            """, data)
+            conn.commit()
+            return len(data)
+    except Exception as e:
+        logger.warning("写入行情快照缓存失败: %s", e)
+        return 0
+
+
+def fetch_adjust_factors(code: str, adjust_type: str = 'qfq',
+                         exchange: str = None, asset_type: str = None,
+                         force: bool = True) -> list:
+    """读取复权因子缓存，返回 [(factor_date, adj_factor, updated_at), ...]。"""
+    if asset_type is None:
+        asset_type = infer_asset_type(code, exchange)
+    code, exchange, asset_type = normalize_instrument(
+        code, exchange, asset_type)
+    try:
+        with get_connection(force=force) as conn:
+            if conn is None:
+                return []
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT factor_date, adj_factor, updated_at
+                FROM adjust_factors
+                WHERE code = %s AND exchange = %s AND asset_type = %s
+                  AND adjust_type = %s
+                ORDER BY factor_date
+            """, (code, exchange, asset_type, adjust_type))
+            return cursor.fetchall()
+    except Exception as e:
+        logger.debug("读取复权因子缓存失败: %s", e)
+        return []
+
+
+def store_adjust_factors(code: str, rows, adjust_type: str = 'qfq',
+                         exchange: str = None, asset_type: str = None,
+                         source: str = 'sina', force: bool = True) -> int:
+    """写入复权因子缓存。rows 为 [(factor_date, adj_factor), ...]。"""
+    if not rows:
+        return 0
+    import pandas as pd
+    if asset_type is None:
+        asset_type = infer_asset_type(code, exchange)
+    code, exchange, asset_type = normalize_instrument(
+        code, exchange, asset_type)
+    data = []
+    for row in rows:
+        try:
+            d, factor = row[0], row[1]
+            ds = pd.to_datetime(d).strftime('%Y-%m-%d')
+            fv = float(factor)
+            if fv <= 0 or pd.isna(fv):
+                continue
+            data.append((code, exchange, asset_type, adjust_type,
+                         ds, fv, source))
+        except Exception:
+            continue
+    if not data:
+        return 0
+    try:
+        with get_write_connection(force=force) as conn:
+            if conn is None:
+                return 0
+            cursor = conn.cursor()
+            _ensure_cache_tables(cursor)
+            cursor.executemany("""
+                INSERT INTO adjust_factors
+                    (code, exchange, asset_type, adjust_type,
+                     factor_date, adj_factor, source)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                ON DUPLICATE KEY UPDATE
+                    adj_factor = VALUES(adj_factor),
+                    source = VALUES(source),
+                    updated_at = CURRENT_TIMESTAMP
+            """, data)
+            conn.commit()
+            return len(data)
+    except Exception as e:
+        logger.warning("写入复权因子缓存失败: %s", e)
+        return 0
 
 
 def fetch_dividend_events(code: str, exchange: str = None,

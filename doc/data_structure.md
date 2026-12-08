@@ -295,6 +295,37 @@ QualityValueFactorStrategy 内置缓存(aKshare):
 
 ---
 
+### 7.3.1 行情快照缓存表 (`instrument_snapshots`)
+
+缓存股票列表携带的名称、总市值、PE、现价，避免每次 analyze/scan 都重新获取网络股票列表。
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `code` / `exchange` / `asset_type` |  | 资产主键 |
+| `name` | VARCHAR(50) | 资产名称 |
+| `mktcap` | DOUBLE | 总市值（万元） |
+| `pe` | DOUBLE | 市盈率 |
+| `price` | DOUBLE | 价格 |
+| `source` | VARCHAR(20) | 来源（stock_list/resolve 等） |
+| `updated_at` | TIMESTAMP | 最近更新时间 |
+
+### 7.3.2 复权因子缓存表 (`adjust_factors`)
+
+缓存新浪 qfq/hfq 因子节点；缓存更新时间早于分析结束日时才刷新网络。
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `code` / `exchange` / `asset_type` |  | 资产标识 |
+| `adjust_type` | VARCHAR(10) | `qfq` / `hfq` |
+| `factor_date` | DATE | 因子节点日期 |
+| `adj_factor` | DOUBLE | 复权因子 |
+| `source` | VARCHAR(20) | 来源，默认 sina |
+| `created_at` / `updated_at` | TIMESTAMP | 时间戳 |
+
+**主键:** `(code, exchange, asset_type, adjust_type, factor_date)`
+
+---
+
 ### 7.4 技术指标表 (`daily_indicators`)
 
 存储每日计算的技术指标。

@@ -109,8 +109,17 @@ def compute_signal_score(df, signals=None):
     # 1 DMI
     if _last(adx) is not None and _last(pdi) is not None and _last(mdi) is not None:
         a, p, m = _last(adx), _last(pdi), _last(mdi)
+        p_prev = pdi.iloc[-2] if len(pdi) > 1 and pd.notna(pdi.iloc[-2]) else None
+        p_prev2 = pdi.iloc[-3] if len(pdi) > 2 and pd.notna(pdi.iloc[-3]) else None
+        pdi_rising = (p_prev is not None and p_prev2 is not None
+                      and p > p_prev > p_prev2)
+        pdi_falling = (p_prev is not None and p_prev2 is not None
+                       and p < p_prev < p_prev2)
         if a >= 20:
-            parts[0] = 1 if p > m else (-1 if p < m else 0)
+            if p > m or (pdi_rising and (m - p) < 20):
+                parts[0] = 1
+            elif p < m or (pdi_falling and (p - m) < 20):
+                parts[0] = -1
 
     # 2 MACD
     if _last(bar) is not None:
@@ -118,9 +127,9 @@ def compute_signal_score(df, signals=None):
         prev_bar = bar.iloc[-2] if len(bar) > 1 and pd.notna(bar.iloc[-2]) else None
         prev2_bar = bar.iloc[-3] if len(bar) > 2 and pd.notna(bar.iloc[-3]) else None
         if prev_bar is not None and prev2_bar is not None:
-            if b > 0 and b > prev_bar > prev2_bar:
+            if b > prev_bar > prev2_bar:
                 parts[1] = 1
-            elif b < 0 and b < prev_bar < prev2_bar:
+            elif b < prev_bar < prev2_bar:
                 parts[1] = -1
 
     # 3 OBV
@@ -217,16 +226,14 @@ def compute_signal_score(df, signals=None):
     parts[7] = _atr_position_score(df, signals)
 
     # 9 KDJ
-    kdj_k = pd.to_numeric(df.get('KDJ_K'), errors='coerce')
     kdj_d = pd.to_numeric(df.get('KDJ_D'), errors='coerce')
     kdj_j = pd.to_numeric(df.get('KDJ_J'), errors='coerce')
-    k = _last(kdj_k)
     d = _last(kdj_d)
     j = _last(kdj_j)
-    if k is not None or d is not None or j is not None:
-        if (k is not None and k < 20) or (j is not None and j < 0):
+    if d is not None and j is not None:
+        if d < 20 and j < 0:
             parts[8] = 1
-        elif (d is not None and d > 80) or (j is not None and j > 100):
+        elif d > 80 and j > 100:
             parts[8] = -1
 
     # 10 SAR
@@ -322,8 +329,16 @@ def compute_signal_score_series(df, signals=None):
     p = zeros()
     if adx is not None and pdi is not None and mdi is not None:
         valid = adx.notna() & pdi.notna() & mdi.notna() & (adx >= 20)
-        p[valid & (pdi > mdi)] = 1
-        p[valid & (pdi < mdi)] = -1
+        pdi_prev = pdi.shift(1)
+        pdi_prev2 = pdi.shift(2)
+        pdi_rising = (pdi > pdi_prev) & (pdi_prev > pdi_prev2)
+        pdi_falling = (pdi < pdi_prev) & (pdi_prev < pdi_prev2)
+        buy = valid & ((pdi > mdi)
+                       | (pdi_rising & ((mdi - pdi) < 20)))
+        sell = valid & ((pdi < mdi)
+                        | (pdi_falling & ((pdi - mdi) < 20)))
+        p[buy] = 1
+        p[sell & ~buy] = -1
     parts.append(p)
 
     # 2 MACD
@@ -331,8 +346,8 @@ def compute_signal_score_series(df, signals=None):
     if bar is not None:
         prev = bar.shift(1)
         prev2 = bar.shift(2)
-        up = (bar > 0) & (bar > prev) & (prev > prev2)
-        down = (bar < 0) & (bar < prev) & (prev < prev2)
+        up = (bar > prev) & (prev > prev2)
+        down = (bar < prev) & (prev < prev2)
         p[up] = 1
         p[down & ~up] = -1
     parts.append(p)
@@ -412,15 +427,14 @@ def compute_signal_score_series(df, signals=None):
 
     # 9 KDJ
     p = zeros()
-    kdj_k = pd.to_numeric(df.get('KDJ_K'), errors='coerce')
     kdj_d = pd.to_numeric(df.get('KDJ_D'), errors='coerce')
     kdj_j = pd.to_numeric(df.get('KDJ_J'), errors='coerce')
-    if any(v is not None for v in (kdj_k, kdj_d, kdj_j)):
+    if kdj_d is not None or kdj_j is not None:
         def _s(v):
             return v if v is not None else pd.Series(np.nan, index=index)
-        k, d, j = _s(kdj_k), _s(kdj_d), _s(kdj_j)
-        buy = (k < 20) | (j < 0)
-        sell = (d > 80) | (j > 100)
+        d, j = _s(kdj_d), _s(kdj_j)
+        buy = (d < 20) & (j < 0)
+        sell = (d > 80) & (j > 100)
         p[buy] = 1
         p[sell & ~buy] = -1
     parts.append(p)

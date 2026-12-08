@@ -36,7 +36,10 @@ from core.risk import risk_report
 from core.strategy import Strategy
 from core.thresholds import get_threshold
 from core.config import load_config, app_root
-from core.db import check_db_connection, fetch_valuation, infer_asset_type
+from core.db import (check_db_connection, fetch_valuation, infer_asset_type,
+                     fetch_stock_info, store_stock_info,
+                     fetch_instrument_snapshots, store_instrument_snapshots,
+                     normalize_instrument)
 from core.constants import TRADING_DAYS_PER_YEAR
 from core.market_breadth import ensure_adr_sample_coverage
 from core.market_trend import (analyze_market_trend, analyze_stock_trend,
@@ -52,6 +55,8 @@ from strategies.boma_strategy import (BOMAStrategy, SIGNAL_MACD_SELL,
                                       SIGNAL_MACD1_SELL, SIGNAL_MACD2_SELL,
                                       SIGNAL_BOLL1_SELL, SIGNAL_BOLL2_SELL,
                                       SIGNAL_TREND_SELL, ATR_MAX_DRAWDOWN, _sw_enabled,
+                                      set_condition_switches, set_signal_masks,
+                                      _buy_conditions, _sell_conditions,
                                       _bollinger_values, _macd_values,
                                       _rsi14_values, _kdj_values, _apply_condition_groups)
 from strategies.kdj_strategy import KDJStrategy
@@ -225,15 +230,13 @@ def _set_downloss_sell(v):
     _DOWNLOSS_SELL = bool(v)
 
 
-def _market_states_for_df(df):
-    """获取与 df 日期对齐、按个股市值选择指数的大盘趋势状态。"""
+def _market_states_for_index(df, index_code):
+    """获取与 df 日期对齐的指定指数趋势状态。"""
     if df is None or len(df) == 0:
         return None
     try:
         start = pd.Timestamp(df.index[0])
         end = pd.Timestamp(df.index[-1])
-        symbol = str(df.attrs.get('symbol') or '').strip()
-        index_code = _symbol_index_code(symbol)
         states = _TREND_STATES_PRECOMPUTED.get(index_code)
         if states is None:
             states = market_trend_states(f'{start.year}-01-01',
@@ -243,6 +246,14 @@ def _market_states_for_df(df):
         return states.reindex(df.index, method='ffill')
     except Exception:
         return None
+
+
+def _market_states_for_df(df):
+    """获取与 df 日期对齐、按个股市值选择指数的大盘趋势状态。"""
+    if df is None or len(df) == 0:
+        return None
+    symbol = str(df.attrs.get('symbol') or '').strip()
+    return _market_states_for_index(df, _symbol_index_code(symbol))
 
 
 def _apply_market_regime_to_signals(signals, strategy, df, market_states=None,
@@ -332,7 +343,8 @@ def _apply_downloss_sell_to_signals(signals, df, market_states=None):
 
 
 def _generate_effective_signals(strategy, df, apply_market_regime=True,
-                                market_states=None, apply_downloss_signal=True):
+                                market_states=None, apply_downloss_signal=True,
+                                forced_buy_date=None):
     """生成最终交易信号
 
     - BOLL/BOMA：在策略内部同步 -sn 与ATR 移动止损；
@@ -344,16 +356,26 @@ def _generate_effective_signals(strategy, df, apply_market_regime=True,
         market_states = _market_states_for_df(df)
     if market_states is not None:
         df.attrs['market_states'] = market_states
+    for attr_name, index_code in (
+            ('market_states_hs300', _HS300_INDEX_CODE),
+            ('market_states_zz1000', _ZZ1000_INDEX_CODE)):
+        if attr_name not in df.attrs or df.attrs.get(attr_name) is None:
+            index_states = _market_states_for_index(df, index_code)
+            if index_states is not None:
+                df.attrs[attr_name] = index_states
 
     if getattr(strategy, 'integrates_buy_filter', False):
         signals = strategy.generate_signals(df)
         signals = _mask_signal_warmup(signals)
     else:
         signals = _mask_signal_warmup(strategy.generate_signals(df))
-    if apply_market_regime:
+    if (apply_market_regime
+            and not getattr(strategy, 'skip_market_regime', False)):
         signals = _apply_market_regime_to_signals(
             signals, strategy, df, market_states=market_states)
     signals = _apply_stock_limit(signals, df)
+    if forced_buy_date:
+        signals = _apply_forced_buy(signals, forced_buy_date)
     return signals
 
 
@@ -521,11 +543,13 @@ _SYMBOL_CAP_MAP = {}
 _SYMBOL_NAME_MAP = {}
 _SYMBOL_PE_MAP = {}
 _SYMBOL_PRICE_MAP = {}
+_SYMBOL_SNAPSHOT_KNOWN = set()
 _CAP_LIST_LOADED = False
 _TREND_STATES_PRECOMPUTED = {}
 
 # --limit：命中条件时限制买入
 _LIMIT_ENABLED = False
+_LIMIT_MASK = '0000'
 _LIMIT_CFG = {}
 _LIMIT_CACHE = {}
 _LIMIT_FETCHER = None
@@ -540,6 +564,82 @@ def _preload_trend_states(start_date, end_date):
         _ZZ1000_INDEX_CODE: market_trend_states(
             start_date, end_date, _ZZ1000_INDEX_CODE),
     }
+
+
+def _snapshot_float(value, positive=False):
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if pd.isna(num):
+        return None
+    if positive and num <= 0:
+        return None
+    return num
+
+
+def _apply_symbol_snapshot(row):
+    """把数据库/网络快照的一行写入内存映射。"""
+    sym = str(row.get('code') or '').strip()
+    if not sym:
+        return
+    _SYMBOL_SNAPSHOT_KNOWN.add(sym)
+    cap = _snapshot_float(row.get('mktcap'), positive=True)
+    pe = _snapshot_float(row.get('pe'))
+    price = _snapshot_float(row.get('price'), positive=True)
+    name = str(row.get('name') or '').strip()
+    if cap is not None:
+        _SYMBOL_CAP_MAP[sym] = cap
+    if pe is not None:
+        _SYMBOL_PE_MAP[sym] = pe
+    if price is not None:
+        _SYMBOL_PRICE_MAP[sym] = price
+    if name:
+        _SYMBOL_NAME_MAP[sym] = name
+
+
+def _load_symbol_snapshots_from_db(symbols):
+    """优先从 instrument_snapshots 恢复市值/名称/PE/现价。"""
+    try:
+        rows = fetch_instrument_snapshots(symbols, force=True)
+    except Exception:
+        return
+    for row in rows:
+        _apply_symbol_snapshot(row)
+
+
+def _persist_symbol_snapshots(stock_list):
+    """把网络股票列表中的名称/市值/PE/现价写入数据库快照。"""
+    if stock_list is None or len(stock_list) == 0:
+        return
+    if 'symbol' not in stock_list.columns:
+        return
+    def _value(col, idx):
+        if col not in stock_list.columns:
+            return None
+        return stock_list[col].iloc[idx]
+
+    rows = []
+    for idx, raw_sym in enumerate(stock_list['symbol']):
+        sym = str(raw_sym or '').strip()
+        if not sym:
+            continue
+        try:
+            code, exchange, asset_type = normalize_instrument(
+                sym, asset_type=infer_asset_type(sym))
+        except Exception:
+            continue
+        name = str(_value('name', idx) or '').strip()
+        mktcap = _snapshot_float(_value('mktcap', idx), positive=True)
+        pe = _snapshot_float(_value('pe', idx))
+        price = _snapshot_float(_value('price', idx), positive=True)
+        rows.append((code, exchange, asset_type, name or None,
+                     mktcap, pe, price))
+    if rows:
+        try:
+            store_instrument_snapshots(rows, source='stock_list', force=True)
+        except Exception:
+            pass
 
 
 def _update_symbol_cap_map(stock_list):
@@ -560,6 +660,7 @@ def _update_symbol_cap_map(stock_list):
         names = stock_list['name'] if 'name' in stock_list.columns else None
         for i, sym in enumerate(syms):
             sym = str(sym)
+            _SYMBOL_SNAPSHOT_KNOWN.add(sym)
             if caps is not None:
                 cap = caps.iloc[i]
                 if pd.notna(cap) and float(cap) > 0:
@@ -581,11 +682,18 @@ def _update_symbol_cap_map(stock_list):
 
 
 def _ensure_symbol_cap_map(symbols=None):
-    """确保目标股票的总市值已加载；首选源列表不含总市值时回退新浪列表；仍无法获取时按中证1000处理。"""
+    """确保目标股票的总市值已加载；优先读数据库快照，不足时再访问网络。"""
     global _CAP_LIST_LOADED
     need = [str(s).strip() for s in (symbols or []) if str(s).strip()]
     if need and all(s in _SYMBOL_CAP_MAP for s in need):
         return
+    if need:
+        _load_symbol_snapshots_from_db(need)
+        need_cap = _LIMIT_ENABLED and _LIMIT_MASK[3] == '1'
+        if (all(s in _SYMBOL_SNAPSHOT_KNOWN for s in need)
+                and (not need_cap
+                     or all(s in _SYMBOL_CAP_MAP for s in need))):
+            return
     if _CAP_LIST_LOADED:
         return
     _CAP_LIST_LOADED = True
@@ -595,6 +703,7 @@ def _ensure_symbol_cap_map(symbols=None):
         fetcher = DataFetcher()
         df = fetcher.get_stock_list(sort_key='mktcap', max_pages=pages)
         _update_symbol_cap_map(df)
+        _persist_symbol_snapshots(df)
     except Exception:
         pass
     # 首选源（baostock/eastmoney/akshare）的股票列表可能不含总市值，改用新浪列表补充
@@ -604,6 +713,7 @@ def _ensure_symbol_cap_map(symbols=None):
                 fetcher = DataFetcher()
             df_sina = fetcher._get_stock_list_sina('mktcap', pages)
             _update_symbol_cap_map(df_sina)
+            _persist_symbol_snapshots(df_sina)
         except Exception:
             pass
 
@@ -615,13 +725,33 @@ def _get_limit_fetcher():
     return _LIMIT_FETCHER
 
 
-def _set_limit(enabled):
-    """设置 --limit 开关，并从 squant.toml 的 [tool.stock-quant.limit] 读取边界值。"""
-    global _LIMIT_ENABLED, _LIMIT_CFG
-    _LIMIT_ENABLED = bool(enabled)
+def _normalize_limit_mask(value):
+    """规范化 --limit 四位掩码：ST/PE/价格/市值，1启用，0关闭。"""
+    if value is None or value is False:
+        return '0000'
+    if value is True:
+        return '1111'
+    text = str(value).strip()
+    if text.lower() == 'true':
+        return '1111'
+    if re.fullmatch(r'[01]{4}', text):
+        return text
+    raise click.ClickException(
+        '--limit 参数必须为4位0/1，例如 --limit 1011；'
+        '仅输入 --limit 等价于 --limit 1111')
+
+
+def _set_limit(value):
+    """设置 --limit 四位掩码，并从 squant.toml 读取各条件阈值。
+
+    掩码顺序：ST、PE、价格、总市值。
+    仅输入 --limit 时 Click 会传入 1111。
+    """
+    global _LIMIT_ENABLED, _LIMIT_MASK, _LIMIT_CFG
+    _LIMIT_MASK = _normalize_limit_mask(value)
+    _LIMIT_ENABLED = '1' in _LIMIT_MASK
     _LIMIT_CACHE.clear()
-    cfg = {'LIMIT_ST': 1.0, 'LIMIT_PRICE': 2.0,
-           'LIMIT_PE': 2.0, 'LIMIT_CAPITAL': 40.0}
+    cfg = {'LIMIT_PRICE': 2.0, 'LIMIT_PE': 2.0, 'LIMIT_CAPITAL': 40.0}
     if _LIMIT_ENABLED:
         try:
             sec = (_load_quant_config() or {}).get('limit') or {}
@@ -660,10 +790,13 @@ def _stock_limit_reasons(symbol, name=None, ref_date=None):
         except (TypeError, ValueError):
             return 0.0
 
-    st_limit = _num('LIMIT_ST', 1.0)
     price_limit = _num('LIMIT_PRICE', 2.0)
     pe_limit = _num('LIMIT_PE', 2.0)
     cap_limit = _num('LIMIT_CAPITAL', 40.0)
+    st_enabled = _LIMIT_MASK[0] == '1'
+    pe_enabled = _LIMIT_MASK[1] == '1'
+    price_enabled = _LIMIT_MASK[2] == '1'
+    cap_enabled = _LIMIT_MASK[3] == '1'
 
     reasons = []
     nm = name if name is not None else _SYMBOL_NAME_MAP.get(sym, '')
@@ -672,7 +805,7 @@ def _stock_limit_reasons(symbol, name=None, ref_date=None):
     start = (pd.Timestamp(ref) - pd.Timedelta(days=365)).strftime('%Y-%m-%d')
 
     close_series = None
-    if price_limit > 0 or pe_limit > 0:
+    if price_enabled or pe_enabled:
         try:
             kdf = _get_limit_fetcher().get_stock_data(sym, start, ref)
             if kdf is not None and len(kdf) > 0 and 'close' in kdf.columns:
@@ -683,18 +816,18 @@ def _stock_limit_reasons(symbol, name=None, ref_date=None):
             close_series = None
 
     # 1. ST
-    if st_limit >= 1 and 'ST' in str(nm or '').upper():
+    if st_enabled and 'ST' in str(nm or '').upper():
         reasons.append('ST')
 
     # 2. 价格翻倍
-    if price_limit > 0 and close_series is not None and len(close_series) >= 2:
+    if price_enabled and close_series is not None and len(close_series) >= 2:
         first = float(close_series.iloc[0])
         last = float(close_series.iloc[-1])
         if first > 0 and last >= first * price_limit:
             reasons.append(f'价格{last / first:.2f}倍')
 
     # 3. PE 为负或翻倍
-    if pe_limit > 0:
+    if pe_enabled:
         try:
             rows = fetch_valuation(sym, start_date=start,
                                    asset_type=infer_asset_type(sym), force=True)
@@ -724,7 +857,7 @@ def _stock_limit_reasons(symbol, name=None, ref_date=None):
                 reasons.append(f'PE{current / positives[0]:.2f}倍')
 
     # 4. 总市值低于阈值（市值单位：万元）
-    if cap_limit > 0:
+    if cap_enabled:
         cap = _SYMBOL_CAP_MAP.get(sym)
         if cap is not None:
             cap_ref = float(cap)
@@ -872,19 +1005,131 @@ def _run_strategy(strategy_key, df, capital=100000, is_index=False, enhance=0):
     return result
 
 
-def _run_single_analysis(df, strategy_key, capital, chart_gen, prefix='', strategy_map=None, enhance=0):
+def _apply_forced_buy(signals, buy_date):
+    """在指定日期若尚未持仓，则强制产生买入信号。"""
+    if signals is None or len(signals) == 0 or not buy_date:
+        return signals
+    try:
+        target = pd.Timestamp(buy_date)
+    except Exception:
+        return signals
+    if target not in signals.index:
+        return signals
+    in_pos = False
+    for idx, val in signals.items():
+        if idx >= target:
+            break
+        try:
+            v = float(val)
+        except (TypeError, ValueError):
+            continue
+        if v > 0 and not in_pos:
+            in_pos = True
+        elif v < 0 and in_pos:
+            in_pos = False
+    if not in_pos:
+        attrs = dict(getattr(signals, 'attrs', {}) or {})
+        signals = signals.copy()
+        signals.loc[target] = 1.0
+        attrs['forced_buy_date'] = target.strftime('%Y-%m-%d')
+        signals.attrs.update(attrs)
+    return signals
+
+
+def _run_single_analysis(df, strategy_key, capital, chart_gen, prefix='', strategy_map=None, enhance=0, buy_date=None):
     """运行单个策略的完整分析流程（图表在外部统一生成）"""
     if strategy_map is None:
         strategy_map = STRATEGY_MAP
     strategy_name = _strat_label(strategy_key, strategy_map)
     strategy = _build_strategy_instance(strategy_key, strategy_map, enhance)
 
-    signals = _generate_effective_signals(strategy, df)
+    signals = _generate_effective_signals(
+        strategy, df, forced_buy_date=buy_date)
     raw_signals = signals
 
     engine = BacktestEngine(initial_capital=capital, fix_capital=_FIX_CAPITAL)
     result = engine.run(df, signals, position_style=_get_position_style())
     result['raw_signals'] = raw_signals
+
+    # analyze 交易明细需要买入原因，按每笔 entry_date 回推策略信号原因
+    try:
+        _tdf = result.get('trades_df')
+        if _tdf is not None and len(_tdf) > 0:
+            _entry_reasons = []
+            _exit_reasons = []
+            for _, _t in _tdf.iterrows():
+                try:
+                    _d = pd.Timestamp(_t.get('entry_date'))
+                    if (buy_date
+                            and _d.normalize() == pd.Timestamp(buy_date)):
+                        _entry_reasons.append('指定日期强制买入')
+                    else:
+                        _entry_reasons.append(
+                            _onestock_signal_entry_detail(
+                                strategy_key, df, _d))
+                except Exception:
+                    _entry_reasons.append('策略买入信号')
+                try:
+                    _xd = pd.Timestamp(_t.get('exit_date'))
+                    _hold = {'entry_date': pd.Timestamp(_t.get('entry_date'))}
+                    _exit_reasons.append(
+                        _onestock_signal_exit_detail(
+                            strategy_key, df, _xd, _hold))
+                except Exception:
+                    _exit_reasons.append(str(_t.get('exit_reason') or '卖出信号'))
+            _tdf = _tdf.copy()
+            _tdf['entry_reason_detail'] = _entry_reasons
+            _tdf['exit_reason_detail'] = _exit_reasons
+            result['trades_df'] = _tdf
+    except Exception:
+        pass
+
+    # 收集未形成交易的买入/卖出信号，供 analyze HTML 交易明细展示
+    try:
+        _tdf = result.get('trades_df')
+        _buy_dates = set()
+        _sell_dates = set()
+        if _tdf is not None and len(_tdf) > 0:
+            for _, _t in _tdf.iterrows():
+                try:
+                    _buy_dates.add(pd.Timestamp(_t.get('entry_date')).normalize())
+                except Exception:
+                    pass
+                try:
+                    _sell_dates.add(pd.Timestamp(_t.get('exit_date')).normalize())
+                except Exception:
+                    pass
+        _close = pd.to_numeric(df['close'], errors='coerce')
+        _events = []
+        for _idx, _val in signals.items():
+            try:
+                _v = float(_val)
+            except (TypeError, ValueError):
+                continue
+            if _v == 0:
+                continue
+            _dn = pd.Timestamp(_idx).normalize()
+            if _v > 0 and _dn in _buy_dates:
+                continue
+            if _v < 0 and _dn in _sell_dates:
+                continue
+            _price = _close.loc[_idx] if _idx in _close.index else None
+            if _v > 0:
+                _reason = _onestock_signal_entry_detail(
+                    strategy_key, df, _idx)
+                _side = '买入'
+            else:
+                try:
+                    _reason = _onestock_signal_exit_detail(
+                        strategy_key, df, _idx, {})
+                except Exception:
+                    _reason = _signal_reason(strategy_key, -1)
+                _side = '卖出'
+            _events.append({'date': _idx, 'price': _price,
+                            'side': _side, 'reason': _reason})
+        result['untraded_signal_events'] = _events
+    except Exception:
+        result['untraded_signal_events'] = []
 
     risk = risk_report(result['daily_returns'].dropna(), result['equity_curve'])
     result.update(risk)
@@ -909,6 +1154,19 @@ def _truncate_analysis_df(df, start_date):
     if df is None or len(df) == 0:
         return df
     return df[df.index >= pd.Timestamp(start_date)]
+
+
+def _normalize_buy_date(value):
+    """校验 -b/--buy-date 的 YYYYMMDD 格式。"""
+    if not value:
+        return None
+    text = str(value).strip()
+    for fmt in ('%Y%m%d', '%Y-%m-%d'):
+        try:
+            return datetime.strptime(text, fmt).strftime('%Y-%m-%d')
+        except ValueError:
+            continue
+    raise click.ClickException(f'--buy-date 日期格式错误: {value}，期望 YYYYMMDD')
 
 
 def _previous_trading_date(date_str):
@@ -1085,9 +1343,49 @@ def _message_option(f):
                         help='运行时备注信息（任意字符串），写入 HTML 报告')(f)
 
 
+def _switch_option(f):
+    """--switch：六位条件组开关。"""
+    return click.option(
+        '--switch', 'switch_mask', default='111111', show_default=True,
+        metavar='s1s2s3s4s5s6',
+        help='六位条件开关：买白/买黑/卖白/卖黑/全局买黑/全局卖黑；'
+             '1启用，0停用（默认111111）')(f)
+
+
+def _set_condition_switches_cli(value):
+    try:
+        set_condition_switches(value)
+    except Exception as exc:
+        raise click.ClickException(str(exc))
+
+
+def _swbuy_option(f):
+    """--swbuy：BOMA 买入信号位置开关。"""
+    return click.option(
+        '--swbuy', 'swbuy_mask', default=None, metavar='[MASK]',
+        help='BOMA买入信号开关，按位置：BOLL/MACD1/MACD2/ADX/TREND/KDJ；'
+             '1启用，0失能；优先于 squant.toml')(f)
+
+
+def _swsell_option(f):
+    """--swsell：BOMA 卖出信号位置开关。"""
+    return click.option(
+        '--swsell', 'swsell_mask', default=None, metavar='[MASK]',
+        help='BOMA卖出信号开关，按位置：BOLL1/BOLL2/MACD1/MACD2/ATR/TREND/KDJ；'
+             '1启用，0失能；优先于 squant.toml')(f)
+
+
+def _set_signal_masks_cli(buy_mask=None, sell_mask=None):
+    try:
+        set_signal_masks(buy_mask, sell_mask)
+    except Exception as exc:
+        raise click.ClickException(str(exc))
+
+
 def _format_cmd_params(symbol, symbol_file, hot, start, end, strategy, is_index,
                        capital, output, output_file, threads,
-                       filter_signal=None, chart=False):
+                       filter_signal=None, chart=False,
+                       swbuy_mask=None, swsell_mask=None):
     """构建命令选项参数摘要字符串，用于在报告中标注本次运行所用的选项"""
     parts = ['analyze']
     if symbol:
@@ -1112,6 +1410,10 @@ def _format_cmd_params(symbol, symbol_file, hot, start, end, strategy, is_index,
         parts.append(f'-f {filter_signal}')
     if chart:
         parts.append('--chart')
+    if swbuy_mask:
+        parts.append(f'--swbuy {swbuy_mask}')
+    if swsell_mask:
+        parts.append(f'--swsell {swsell_mask}')
     return ' '.join(parts)
 
 
@@ -1175,6 +1477,8 @@ def _signal_reason(strategy_key, signal, enhance=0):
         return '综合得分 Z 值≥阈值（买）' if buy else '综合得分 Z 值≤阈值（卖）'
     if base == 'hold':
         return '买入持有'
+    if base == 'boma':
+        return 'BOMA策略买入信号' if buy else 'BOMA策略卖出信号'
     return '买入信号' if buy else '卖出信号'
 
 
@@ -1206,19 +1510,22 @@ def _trades_summary_row(headers, trades_df, pnl_spec=',.2f'):
     return row
 
 
-def _build_trades_detail_table(trades_df):
-    """由回测交易记录构建「买卖时间与盈亏」明细表，返回 (headers, rows)
+def _build_trades_detail_table(trades_df, include_entry_reason=False,
+                                untraded_events=None):
+    """由回测交易记录及未交易信号构建交易/信号明细表。
 
-    每笔（完整买入→卖出）记录：买入日期/卖出日期/买入价/卖出价/持股数/持仓天数/
-    收益率/盈亏额/退出原因。entry_price 为持仓加权平均成本。
+    include_entry_reason=True 时输出买入/卖出信号与买入/卖出原因；
+    untraded_events 为未形成交易的信号事件列表。
     """
-    headers = ['买入日期', '卖出日期', '买入价', '卖出价', '持股数', '持仓天数', '收益率', '盈亏额', '退出原因']
+    headers = ['买入日期', '卖出日期', '买入价', '卖出价', '持股数',
+               '持仓天数', '收益率', '盈亏额']
+    headers += (['买入原因', '卖出原因']
+                if include_entry_reason else ['退出原因'])
     rows = []
-    if trades_df is None or len(trades_df) == 0:
-        return headers, rows
     reason_map = {'signal': '信号', 'end': '期末平仓', 'replace': '换股',
                   'downloss': '大盘下跌/震荡止损'}
-    for _, t in trades_df.iterrows():
+    for _, t in ((trades_df.iterrows() if trades_df is not None
+                  and len(trades_df) > 0 else [])):
         ed = t.get('entry_date')
         xd = t.get('exit_date')
         ed = ed.strftime('%Y-%m-%d') if hasattr(ed, 'strftime') else str(ed)
@@ -1229,14 +1536,167 @@ def _build_trades_detail_table(trades_df):
         ret = float(t.get('return', 0) or 0)
         hd = int(t.get('holding_days', 0) or 0)
         pnl = (xp - ep) * pos
-        reason = reason_map.get(t.get('exit_reason'), t.get('exit_reason'))
-        rows.append([ed, xd, f'{ep:.4f}', f'{xp:.4f}', f'{pos:.0f}',
-                     hd, f'{ret * 100:.2f}%', f'{pnl:,.2f}', reason])
+        reason = (t.get('exit_reason_detail')
+                  or reason_map.get(t.get('exit_reason'), t.get('exit_reason')))
+        row = [ed, xd, f'{ep:.4f}', f'{xp:.4f}', f'{pos:.0f}',
+               hd, f'{ret * 100:.2f}%', f'{pnl:,.2f}']
+        if include_entry_reason:
+            entry_reason = (t.get('entry_reason_detail')
+                            or t.get('entry_reason')
+                            or '策略买入信号')
+            row.extend([entry_reason, reason])
+        else:
+            row.append(reason)
+        rows.append(row)
+
+    if include_entry_reason and untraded_events:
+        for ev in untraded_events:
+            side = str(ev.get('side') or '')
+            date = ev.get('date')
+            price = ev.get('price')
+            reason = ev.get('reason') or ''
+            dtxt = (date.strftime('%Y-%m-%d') if hasattr(date, 'strftime')
+                    else str(date))
+            ptxt = f'{float(price):.4f}' if price is not None else ''
+            row = ['', '', '', '', '', '', '', '']
+            if side == '买入':
+                row[0] = dtxt
+                row[2] = ptxt
+                row.extend([reason, ''])
+            elif side == '卖出':
+                row[1] = dtxt
+                row[3] = ptxt
+                row.extend(['', reason])
+            else:
+                continue
+            rows.append(row)
+
     # 汇总行：统计持仓天数/收益率/盈亏额合计
     summary = _trades_summary_row(headers, trades_df)
     if summary:
         rows.append(summary)
     return headers, rows
+
+
+_SIGNAL_QUALITY_HEADERS = ['日期', '股票代码', '收盘价', '信号',
+                           '5日涨幅', '信号质量', '信号原因']
+
+
+def _signal_quality_of(pct):
+    """按信号后 5 日涨幅划分质量：好>2%，差<-2%，其余为中。"""
+    if pct is None:
+        return 'N/A'
+    if pct > 2:
+        return '好'
+    if pct < -2:
+        return '差'
+    return '中'
+
+
+def _build_signal_quality_rows(sk, symbol, df, signals):
+    """构建单策略信号质量行：信号后第 5 个交易日收盘价相对信号日收盘价。"""
+    rows = []
+    if df is None or signals is None or len(signals) == 0:
+        return rows
+    close = pd.to_numeric(df['close'], errors='coerce')
+    pos_map = {ts: i for i, ts in enumerate(df.index)}
+    forced_date = (getattr(signals, 'attrs', {}) or {}).get('forced_buy_date')
+    for idx, raw in signals.items():
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if val == 0:
+            continue
+        pos = pos_map.get(idx)
+        if pos is None:
+            continue
+        price = close.iloc[pos]
+        price_val = float(price) if pd.notna(price) else None
+
+        pct = None
+        if pos + 5 < len(close) and price_val not in (None, 0):
+            future = close.iloc[pos + 5]
+            if pd.notna(future):
+                pct = (float(future) / price_val - 1) * 100
+
+        date_txt = (idx.strftime('%Y-%m-%d')
+                    if hasattr(idx, 'strftime') else str(idx))
+        if val > 0:
+            side = '买入'
+            try:
+                is_forced = (forced_date
+                             and date_txt == str(forced_date))
+                reason = ('指定日期强制买入' if is_forced
+                          else _onestock_signal_entry_detail(sk, df, idx))
+            except Exception:
+                reason = '策略买入信号'
+        else:
+            side = '卖出'
+            try:
+                reason = _onestock_signal_exit_detail(sk, df, idx, {})
+            except Exception:
+                reason = '策略卖出信号'
+
+        rows.append([
+            date_txt,
+            symbol,
+            f'{price_val:.2f}' if price_val is not None else 'N/A',
+            side,
+            f'{pct:.2f}%' if pct is not None else 'N/A',
+            _signal_quality_of(pct),
+            reason,
+        ])
+    return rows
+
+
+def _build_signal_quality_tables(records):
+    """records: [(策略key, 策略名, 股票代码, df, signals), ...]；按策略汇总。"""
+    groups = {}
+    for sk, name, symbol, df, signals in records:
+        if sk not in groups:
+            groups[sk] = {'key': sk, 'name': name,
+                          'headers': list(_SIGNAL_QUALITY_HEADERS), 'rows': []}
+        groups[sk]['rows'].extend(
+            _build_signal_quality_rows(sk, symbol, df, signals))
+    for group in groups.values():
+        group['rows'].sort(key=lambda row: (row[0], row[1]))
+    return list(groups.values())
+
+
+def _merge_signal_quality_tables(table_groups):
+    """合并多只股票的信号质量表，仍按策略分组。"""
+    merged = {}
+    for tables in table_groups:
+        for table in tables or []:
+            key = table.get('key') or table.get('name')
+            if key not in merged:
+                merged[key] = {'key': key, 'name': table.get('name') or str(key),
+                               'headers': list(_SIGNAL_QUALITY_HEADERS), 'rows': []}
+            merged[key]['rows'].extend(table.get('rows') or [])
+    return list(merged.values())
+
+
+def _signal_quality_html(tables):
+    """渲染信号质量表 HTML；未启用 verbose 时 tables 为空。"""
+    if not tables:
+        return ''
+    parts = ['<h2>信号质量表</h2>']
+    for table in tables:
+        name = table.get('name') or table.get('key') or '策略'
+        rows = table.get('rows') or []
+        headers = table.get('headers') or _SIGNAL_QUALITY_HEADERS
+        parts.append(f'<h3>{name}</h3>')
+        if not rows:
+            parts.append('<p style="color:#7f8c8d;">无信号记录</p>')
+            continue
+        head = ''.join(f'<th>{h}</th>' for h in headers)
+        body = ''.join(
+            '<tr>' + ''.join(f'<td>{c}</td>' for c in row) + '</tr>'
+            for row in rows)
+        parts.append(f'<table class="detail signal-quality"><tr>{head}</tr>'
+                     f'{body}</table>')
+    return ''.join(parts)
 
 
 # 买卖点分析：忽略时间段最前面 N 天（根数）的信号，统一标注为观望
@@ -1500,7 +1960,8 @@ def _generate_html_report(symbol, sname, start_date, end_date, capital, is_index
                           all_signals=None, latest_close=None, latest_date=None,
                           trading_days=None, report_filename=None, cmd_params='',
                           strategy=None, mode=0, market_trend=None,
-                          signal_reasons=None, stock_trend=None, message=''):
+                          signal_reasons=None, stock_trend=None, message='',
+                          signal_quality_tables=None):
     """生成 HTML 分析报告"""
     import base64
     from datetime import datetime as dt
@@ -1526,8 +1987,10 @@ def _generate_html_report(symbol, sname, start_date, end_date, capital, is_index
         with open(path, 'rb') as f:
             return base64.b64encode(f.read()).decode()
 
-    def _trade_table_html(trades_df):
-        th, tr = _build_trades_detail_table(trades_df)
+    def _trade_table_html(trades_df, untraded_events=None):
+        th, tr = _build_trades_detail_table(
+            trades_df, include_entry_reason=True,
+            untraded_events=untraded_events)
         head = ''.join(f'<th>{h}</th>' for h in th)
         if tr:
             body = ''.join(
@@ -1584,7 +2047,9 @@ def _generate_html_report(symbol, sname, start_date, end_date, capital, is_index
         ]:
             detail_html += f'<tr><td>{label}</td><td>{func()}</td></tr>'
         detail_html += '</table>'
-        detail_html += _trade_table_html(risk.get('trades_df'))
+        detail_html += _trade_table_html(
+            risk.get('trades_df'),
+            risk.get('untraded_signal_events'))
 
         for cname, cpath in charts.items():
             if cpath in embedded_chart_paths:
@@ -1636,6 +2101,7 @@ tr:nth-child(even) {{ background: #f2f2f2; }}
     <span><strong>软件版本:</strong> {__version__}</span>
 </div>
 {_message_info_html(message)}
+{_signal_quality_html(signal_quality_tables)}
 
 <h2>各策略详情</h2>
 {detail_html}
@@ -1823,7 +2289,8 @@ def _img_to_b64(path):
 
 
 def _generate_backtest_html(symbol_label, start_date, end_date, capital, tables, charts_html='',
-                            report_filename=None, source_label=None, message=''):
+                            report_filename=None, source_label=None, message='',
+                            signal_quality_tables=None):
     """生成回测结果的 HTML 报告
 
     Args:
@@ -1834,6 +2301,7 @@ def _generate_backtest_html(symbol_label, start_date, end_date, capital, tables,
         charts_html: 已拼接好的图表 <img> 片段（可空）
         report_filename: 输出文件名（默认自动生成）
         source_label: 数据来源展示文本（如 "sina" / "baostock"）
+        signal_quality_tables: --verbose 时的信号质量表分组数据
     Returns:
         报告文件路径
     """
@@ -1892,6 +2360,7 @@ tr:nth-child(even) {{ background: #f5f6fa; }}
     <span><strong>软件版本:</strong> {__version__}</span>
 </div>
 {_message_info_html(message)}
+{_signal_quality_html(signal_quality_tables)}
 {tables_html}
 <div class="chart">{charts_html}</div>
 </body>
@@ -1910,7 +2379,7 @@ def _build_signal_table(all_stock_data, include_all=False, sort_by_signal=False,
                         preferred_key=None, include_signal_score=False):
     """构建最新信号表数据，返回 (strategy_keys, strategy_names, rows, excluded)
 
-    rows 每行为 [股票标签, 最新价格, 各策略最新信号文本(买/卖/-/N/A)...]（include_signal_score 时末尾附加综合打分）
+    rows 每行为 [股票标签, 最新价格, 各策略最新信号文本(买/卖/-/N/A)..., 信号原因]（include_signal_score 时末尾附加综合打分）
     include_all=False 时仅列示至少有一项策略信号不是"观望"（买/卖）的股票，
     include_all=True 时列出所有股票（不隐藏全部观望的股票）。
     excluded 为被过滤掉的股票数。
@@ -1960,7 +2429,23 @@ def _build_signal_table(all_stock_data, include_all=False, sort_by_signal=False,
         cells = [_signal_text(sigs.get(sk)) for sk in strategy_keys]
         is_watch = not any(c in ('买', '卖') for c in cells)
         trend = str((d.get('stock_trend') or {}).get('state') or '—')
-        row = [label, price_str, trend] + cells
+        reasons_map = d.get('signal_reasons') or {}
+        reason_parts = []
+        for sk, cell in zip(strategy_keys, cells):
+            if cell not in ('买', '卖'):
+                continue
+            reason_text = reasons_map.get(sk)
+            if not reason_text:
+                try:
+                    val = float(sigs.get(sk).iloc[-1])
+                    reason_text = _signal_reason(sk, val)
+                except Exception:
+                    reason_text = cell
+            if len(strategy_keys) > 1:
+                reason_text = f'{strategy_names.get(sk, sk)}:{reason_text}'
+            reason_parts.append(reason_text)
+        reason_cell = '；'.join(reason_parts) if reason_parts else '—'
+        row = [label, price_str, trend] + cells + [reason_cell]
         if include_signal_score:
             row.append(d.get('signal_score') or '—')
         if is_watch:
@@ -2018,7 +2503,7 @@ def _print_signal_table(all_stock_data, include_all=False,
         all_stock_data, include_all=include_all,
         preferred_key=_preferred_strategy_key(),
         include_signal_score=include_signal_score)
-    headers = ['股票代码名称', '最新价格', '个股趋势'] + [strategy_names.get(sk, sk) for sk in strategy_keys]
+    headers = ['股票代码名称', '最新价格', '个股趋势'] + [strategy_names.get(sk, sk) for sk in strategy_keys] + ['信号原因']
     if include_signal_score:
         headers.append('综合打分')
     _print_section('最新信号表')
@@ -2073,8 +2558,10 @@ def _generate_multi_html_report(all_stock_data, strategy, is_index, capital, rep
         with open(path, 'rb') as f:
             return base64.b64encode(f.read()).decode()
 
-    def _trade_table_html(trades_df):
-        th, tr = _build_trades_detail_table(trades_df)
+    def _trade_table_html(trades_df, untraded_events=None):
+        th, tr = _build_trades_detail_table(
+            trades_df, include_entry_reason=True,
+            untraded_events=untraded_events)
         head = ''.join(f'<th>{h}</th>' for h in th)
         if tr:
             body = ''.join(
@@ -2092,6 +2579,8 @@ def _generate_multi_html_report(all_stock_data, strategy, is_index, capital, rep
         preferred_key=_preferred_strategy_key(),
         include_signal_score=include_signal_score)
     excluded = 0  # 全部观望的股票已在 report_data 中剔除，不再显示隐藏备注
+    signal_quality_html = _signal_quality_html(_merge_signal_quality_tables(
+        [d.get('signal_quality_tables') for d in report_data]))
 
     def _signal_cell(text):
         if text.startswith('买') and '≥' not in text:
@@ -2111,13 +2600,15 @@ def _generate_multi_html_report(all_stock_data, strategy, is_index, capital, rep
         price = row[1]
         trend = row[2]
         cells = row[3:3 + n_strat]
-        sig_score = row[-1] if include_signal_score else None
+        reason_cell = row[3 + n_strat]
+        sig_score = row[4 + n_strat] if include_signal_score else None
         _trend_color = {'涨势': '#e74c3c', '跌势': '#27ae60',
                         '震荡': '#f39c12'}.get(trend, '#000000')
         signal_rows += (f'<tr><td>{label}</td><td>{price}</td>'
                         f'<td style="color:{_trend_color};font-weight:bold">{trend}</td>')
         for cell in cells:
             signal_rows += _signal_cell(cell)
+        signal_rows += f'<td>{reason_cell}</td>'
         if include_signal_score:
             signal_rows += f'<td>{sig_score}</td>'
         signal_rows += '</tr>'
@@ -2126,6 +2617,7 @@ def _generate_multi_html_report(all_stock_data, strategy, is_index, capital, rep
                           '<th>个股趋势</th>')
     for sk in strategy_keys:
         signal_table_html += f'<th>{strategy_names.get(sk, sk)}</th>'
+    signal_table_html += '<th>信号原因</th>'
     if include_signal_score:
         signal_table_html += '<th>综合打分</th>'
     signal_table_html += '</tr>' + signal_rows + '</table>'
@@ -2163,7 +2655,8 @@ def _generate_multi_html_report(all_stock_data, strategy, is_index, capital, rep
         for sk in d['strategies_to_run']:
             detail_sections += f'<h3>{smap[sk]}</h3>'
             detail_sections += _trade_table_html(
-                risks.get(sk, {}).get('trades_df'))
+                risks.get(sk, {}).get('trades_df'),
+                risks.get(sk, {}).get('untraded_signal_events'))
 
         # 策略权益曲线对比图
         # 嵌入各策略图表（合并后的多策略图表每股票只展示一次）
@@ -2221,6 +2714,7 @@ tr:nth-child(even) {{ background: #f2f2f2; }}
 <h2>最新信号表</h2>
 {signal_table_html}
 {signal_remark_html}
+{signal_quality_html}
 
 {detail_sections}
 
@@ -2330,6 +2824,44 @@ def _sina_realtime_code(code, exchange=''):
     return f'{ex.lower()}{code}'
 
 
+def _db_symbol_name(code, exchange=''):
+    try:
+        asset_type = infer_asset_type(code, exchange)
+        info = fetch_stock_info(code, exchange=exchange or None,
+                                asset_type=asset_type, force=True)
+        if info and info.get('name'):
+            name = str(info['name']).strip()
+            _save_symbol_name(code, name, exchange)
+            return name
+    except Exception:
+        pass
+    try:
+        for row in fetch_instrument_snapshots([code], force=True):
+            if str(row.get('code')) == str(code) and row.get('name'):
+                _SYMBOL_SNAPSHOT_KNOWN.add(str(code))
+                return str(row['name']).strip()
+    except Exception:
+        pass
+    return ''
+
+
+def _save_symbol_name(code, name, exchange=''):
+    if not code or not name:
+        return
+    try:
+        asset_type = infer_asset_type(code, exchange)
+        code_norm, ex_norm, at_norm = normalize_instrument(
+            code, exchange or None, asset_type)
+        store_stock_info(code_norm, name, exchange=ex_norm or None,
+                         asset_type=at_norm, force=True)
+        store_instrument_snapshots(
+            [(code_norm, ex_norm, at_norm, name, None, None, None)],
+            source='resolve', force=True)
+        _SYMBOL_SNAPSHOT_KNOWN.add(code_norm)
+    except Exception:
+        pass
+
+
 def _resolve_symbol(input_str, exchange=None):
     """将股票代码或名称解析为 (纯数字代码, 股票名称)
 
@@ -2352,6 +2884,10 @@ def _resolve_symbol(input_str, exchange=None):
         ex = (exchange or _exchange_from_token(raw) or '').upper()
         if ex not in ('SH', 'SZ', 'BJ'):
             ex = ''
+        # 0) 数据库优先：stocks / instrument_snapshots 已有名称则不再访问网络
+        db_name = _db_symbol_name(code, ex)
+        if db_name:
+            return code, db_name
         # 1) 实时行情：交易所已知则用该交易所，否则按代码前缀推断
         try:
             sina_code = _sina_realtime_code(code, ex)
@@ -2363,7 +2899,9 @@ def _resolve_symbol(input_str, exchange=None):
             if rt_match:
                 rt_parts = rt_match.group(1).split(',')
                 if rt_parts and rt_parts[0]:
-                    return code, rt_parts[0]
+                    name = rt_parts[0]
+                    _save_symbol_name(code, name, ex)
+                    return code, name
         except Exception:
             pass
         # 2) 回退：Sina 搜索接口
@@ -2378,6 +2916,7 @@ def _resolve_symbol(input_str, exchange=None):
                     fields = item.split(',')
                     if len(fields) >= 4 and fields[2].isdigit():
                         name = fields[4] if len(fields) > 4 and fields[4] else fields[0]
+                        _save_symbol_name(code, name, ex)
                         return code, name
         except Exception:
             pass
@@ -2395,6 +2934,7 @@ def _resolve_symbol(input_str, exchange=None):
                 if len(fields) >= 4 and fields[2].isdigit():
                     code = fields[2]
                     name = fields[4] if len(fields) > 4 and fields[4] else fields[0]
+                    _save_symbol_name(code, name)
                     return code, name
     except Exception:
         pass
@@ -2694,11 +3234,13 @@ def _maxdrawdown_option(f):
 
 
 def _limit_option(f):
-    """限制买入：ST/近一年价格翻倍/PE 翻倍或为负/总市值过低。"""
+    """限制买入四位掩码：ST/PE/价格/总市值。"""
     return click.option(
-        '--limit', is_flag=True, default=False,
-        help='限制买入：ST、当前价超一年前 LIMIT_PRICE 倍、当前PE为负或超一年前 LIMIT_PE 倍、'
-             '总市值低于 LIMIT_CAPITAL 亿元（阈值见 squant.toml [tool.stock-quant.limit]）')(f)
+        '--limit', default=None, flag_value='1111', is_flag=False,
+        metavar='[MASK]',
+        help='限制买入四位掩码，顺序：ST、PE、价格、总市值；1启用/0关闭。'
+             '仅输入 --limit 等价于 --limit 1111。'
+             '阈值见 squant.toml [tool.stock-quant.limit]')(f)
 
 
 @cli.command('analyze')
@@ -2706,11 +3248,15 @@ def _limit_option(f):
 @_maxdrawdown_option
 @_limit_option
 @_message_option
-@click.option('--symbol', '-s', default=None, help='股票代码或名称，可多个，以空格/逗号分隔；多个代码按顺序独立执行（如 "000725,000021"）')
+@_switch_option
+@_swbuy_option
+@_swsell_option
+@click.option('--symbol', '-s', default=None, help='股票代码或名称，可多个，以空格/逗号分隔；多个代码作为同一批分析（如 "000725,000021"）')
 @click.option('--symbol-file', '-sf', default=None, help='从指定文件读取股票代码（空格/逗号/换行分隔）；多个文件用逗号分隔，按文件依次独立执行')
 @click.option('--hot', '-h', default=None, type=int, help='获取热门股票数量（按HotScore热度分排序，存在时忽略 -s 和 -sf）')
 @click.option('--start', '-st', default=None, help='开始日期（默认180天前），格式: YYYYMMDD')
 @click.option('--end', '-e', default=None, help='结束日期（默认今天），格式: YYYYMMDD')
+@click.option('-b', '--buy-date', default=None, help='指定日期若未持仓则强制买入，格式: YYYYMMDD')
 @click.option('--strategy', '-g', default='boma',     help='策略选择 [ma1030|macd|macd1|boll|boma|kdj|sar|quality_value|hold|all]，多个用逗号分隔（默认boma）')
 @click.option('--index', '-i', 'is_index', is_flag=True, default=False, help='指数分析模式（使用通用策略）')
 @click.option('--capital', '-c', default=100, type=float, help='初始资金（单位：万元，默认100万元）')
@@ -2719,45 +3265,47 @@ def _limit_option(f):
 @click.option('--threads', '-x', default=5, type=click.IntRange(1, 6), help='并行进程数 -xN（N=1~6，默认5）')
 @click.option('--filter', '-f', 'filter_signal', default=None, type=click.Choice(['b', 's', 'w']), help='信号过滤，仅输出符合指定信号的股票报告 [b=买入|s=卖出|w=观望]')
 @click.option('--chart', is_flag=True, default=False, help='生成所有股票的K线图等图形并嵌入报告（默认仅生成至少有一个策略信号非观望的股票的图表）')
-@click.option('--verbose', is_flag=True, default=False, help='输出每日信号综合打分（10指标）')
+@click.option('--verbose', is_flag=True, default=False, help='HTML报告中增加信号质量表；综合打分始终输出')
 @click.option('--notify', is_flag=True, default=False, help='对最新信号非观望的股票通过钉钉机器人发送通知（含综合打分及观望极值；读取 squant.toml 的 WEBHOOK 配置）')
 @click.option('--plan-time', default=None, help='定时执行：到指定时间(hhmm，如 0900=09:00)才开始运行，当日已过则顺延到次日')
-def analyze_cmd(symbol, symbol_file, hot, start, end, strategy, is_index, capital, output, output_file, threads, filter_signal, chart, notify, plan_time, src, atr_stop_ratio, verbose, limit, message):
+def analyze_cmd(symbol, symbol_file, hot, start, end, strategy, is_index, capital, output, output_file, threads, filter_signal, chart, notify, plan_time, src, atr_stop_ratio, verbose, limit, message, buy_date, switch_mask, swbuy_mask, swsell_mask):
     """量化分析：重点输出结束日当天的买卖信号
 
     流程：获取数据 -> 计算指标 -> 运行策略 -> 回测 -> 风险分析 -> 生成图表 -> 打印报告
 
     使用 --index/-i 参数可切换到指数分析模式（使用通用策略），适用于分析大盘指数。
-    -s 支持多个股票代码或名称；多个代码按顺序独立执行，相当于多次执行命令。
-    -sf 支持多个文件（逗号分隔）；多个代码/文件输入时按输入项依次独立执行。
+    -s 支持多个股票代码或名称；多个代码作为同一批分析，类似 -sf 单个文件。
+    -sf 支持多个文件（逗号分隔），多个文件按文件依次独立执行；每个文件会合并且 -s 的全部股票。
     都不指定时默认采用 -sf input/pool.txt。
     使用 -h 指定数量时，忽略 -s/-sf，从网络获取最热门股票。
     缺少 -st 时默认分析周期 180 天，缺少 -e 时默认今天。
+    -b/--buy-date 指定日期若未持仓，则强制产生买入信号并进入持仓。
     """
     # 定时执行：--plan-time hhmm，先 sleep 到指定时间再继续
     _sleep_until(plan_time)
 
-    # -s/-sf 支持多个输入：每个代码/文件依次独立执行
-    # --hot 会忽略 -s/-sf，因此热门模式不做拆分
-    _input_runs = _build_symbol_runs(symbol, symbol_file, ignore=bool(hot))
-    if _input_runs:
+    # -s 多个代码作为同一批分析（类似 -sf 单个文件，不再逐个独立执行）。
+    # -sf 多个文件仍按文件依次独立执行，每个文件合并完整的 -s 股票列表。
+    _symbol_tokens = _split_symbol_tokens(symbol)
+    _symbol_files = _split_symbol_files(symbol_file)
+    if not hot and len(_symbol_files) > 1:
         _ctx = click.get_current_context()
         _params = dict(_ctx.params)
         _params['plan_time'] = None
-        for _sym, _file in _input_runs:
-            _params['symbol'] = _sym
+        _params['symbol'] = ','.join(_symbol_tokens) if _symbol_tokens else None
+        for _file in _symbol_files:
             _params['symbol_file'] = _file
             _ctx.invoke(analyze_cmd, **_params)
         return
-    _symbol_tokens = _split_symbol_tokens(symbol)
     if _symbol_tokens:
-        symbol = _symbol_tokens[0]
-    _symbol_files = _split_symbol_files(symbol_file)
+        symbol = ','.join(_symbol_tokens)
     if _symbol_files:
         symbol_file = _symbol_files[0]
 
     mode = 0  # 固定常规分析流程
     set_primary_source(src)
+    _set_condition_switches_cli(switch_mask)
+    _set_signal_masks_cli(swbuy_mask, swsell_mask)
     _set_maxdrawdown(atr_stop_ratio)
     _set_limit(limit)
     capital = capital * 10000  # -c 单位为万元，内部换算为元
@@ -2765,7 +3313,7 @@ def analyze_cmd(symbol, symbol_file, hot, start, end, strategy, is_index, capita
     # 命令选项参数摘要（用于在报告中标注）
     cmd_params = _format_cmd_params(symbol, symbol_file, hot, start, end, strategy,
                                     is_index, capital, output, output_file, threads,
-                                    filter_signal, chart)
+                                    filter_signal, chart, swbuy_mask, swsell_mask)
 
     # 确定要分析的股票列表
     symbols = []
@@ -2858,6 +3406,10 @@ def analyze_cmd(symbol, symbol_file, hot, start, end, strategy, is_index, capita
 
     # 解析日期：缺少 -st 默认180天前，缺少 -e 默认今天
     start_date_str, end_date_str = _parse_dates(start, end)
+    buy_date = _normalize_buy_date(buy_date)
+    if buy_date and not (start_date_str <= buy_date <= end_date_str):
+        raise click.ClickException(
+            f'--buy-date {buy_date} 不在分析区间 {start_date_str} ~ {end_date_str} 内')
     try:
         _adr_info = ensure_adr_sample_coverage(end_date_str)
         if _adr_info.get('fetched'):
@@ -2876,6 +3428,7 @@ def analyze_cmd(symbol, symbol_file, hot, start, end, strategy, is_index, capita
     _set_market_trend(market_trends)
     _print_market_trend(market_trends)
 
+    show_detail_tables = not bool(symbol)
     all_stock_data = []
     if len(symbols) > 1 and threads > 1:
         n_workers = min(threads, len(symbols))
@@ -2883,7 +3436,9 @@ def analyze_cmd(symbol, symbol_file, hot, start, end, strategy, is_index, capita
 
         tasks = [(s, start_date_str, end_date_str, strategy, is_index, capital, output,
                   output_file, True, cmd_params, mode, filter_signal, chart,
-                  _market_dates, verbose or notify, message) for s in symbols]
+                  _market_dates, verbose, message, buy_date,
+                  show_detail_tables, switch_mask, swbuy_mask,
+                  swsell_mask) for s in symbols]
         # 单只股票独立计时，超时只回收对应进程，不影响其它 worker
         all_stock_data = _run_analyze_tasks(tasks, symbols, n_workers, per_stock_timeout=180)
     else:
@@ -2893,7 +3448,12 @@ def analyze_cmd(symbol, symbol_file, hot, start, end, strategy, is_index, capita
             data = _analyze_single(raw_symbol, start_date_str, end_date_str, strategy, is_index, capital, output, output_file,
                                    batch_mode=len(symbols) > 1, cmd_params=cmd_params, mode=mode,
                                    filter_signal=filter_signal, chart=chart,
-                                   verbose=verbose or notify, message=message)
+                                   verbose=verbose, message=message,
+                                   buy_date=buy_date,
+                                   show_detail_tables=show_detail_tables,
+                                   switch_mask=switch_mask,
+                                   swbuy_mask=swbuy_mask,
+                                   swsell_mask=swsell_mask)
             if data is not None:
                 all_stock_data.append(data)
 
@@ -2907,7 +3467,7 @@ def analyze_cmd(symbol, symbol_file, hot, start, end, strategy, is_index, capita
     # 打印最新信号表到屏幕
     if all_stock_data:
         _print_signal_table(all_stock_data, include_all=bool(symbol),
-                            include_signal_score=verbose)
+                            include_signal_score=True)
 
     # 生成汇总 HTML 报告
     if all_stock_data:
@@ -2919,9 +3479,8 @@ def analyze_cmd(symbol, symbol_file, hot, start, end, strategy, is_index, capita
                 source=source_tag, mode=mode,
                 include_all_watch=True,
                 market_trend=_get_market_trend(),
-                include_signal_score=verbose,
+                include_signal_score=True,
                 message=message)
-            click.echo(click.style(f'\n  汇总报告: {html_path}', fg='green'))
         except Exception as e:
             click.echo(click.style(f'\n  汇总报告生成失败: {e}', fg='yellow'))
 
@@ -2931,10 +3490,12 @@ def analyze_cmd(symbol, symbol_file, hot, start, end, strategy, is_index, capita
         _notify_signals(all_stock_data)
 
 
-def _analyze_single(raw_symbol, start, end, strategy, is_index, capital, output, output_file=None, batch_mode=False, cmd_params='', mode=0, filter_signal=None, chart=False, verbose=False, message=''):
+def _analyze_single(raw_symbol, start, end, strategy, is_index, capital, output, output_file=None, batch_mode=False, cmd_params='', mode=0, filter_signal=None, chart=False, verbose=False, message='', buy_date=None, show_detail_tables=True, switch_mask='111111', swbuy_mask=None, swsell_mask=None):
     """分析单只股票"""
     symbol = _parse_code_token(raw_symbol) or raw_symbol.strip()
     exchange = _exchange_from_token(raw_symbol)
+    _set_condition_switches_cli(switch_mask)
+    _set_signal_masks_cli(swbuy_mask, swsell_mask)
 
     try:
         # 股票代码/名称解析
@@ -3001,6 +3562,10 @@ def _analyze_single(raw_symbol, start, end, strategy, is_index, capital, output,
         # 信号分析与报告输出从 start 日期开始：忽略前推的预热期数据
         df = _truncate_analysis_df(df, start_date)
         click.echo(click.style(f'  分析期 {len(df)} 条（预热期数据已忽略）', fg='green'))
+        if buy_date and pd.Timestamp(buy_date) not in df.index:
+            click.echo(click.style(
+                f'  警告: -b {buy_date} 不在分析数据中（非交易日或区间外），未强制买入',
+                fg='yellow'))
 
         # 初始化图表生成器
         date_tag = _build_date_tag(start_date, end_date)
@@ -3057,7 +3622,7 @@ def _analyze_single(raw_symbol, start, end, strategy, is_index, capital, output,
             click.echo(click.style(f'  正在运行策略: {_strat_label(sk, strategy_map)}...', fg='blue'))
             result, chart_paths, sname, signals = _run_single_analysis(
                 df, sk, capital, chart_gen, prefix=stock_label, strategy_map=strategy_map,
-                enhance=strategy_enhance.get(sk, 0)
+                enhance=strategy_enhance.get(sk, 0), buy_date=buy_date
             )
             all_results[sk] = result
             all_risks[sk] = result
@@ -3128,33 +3693,29 @@ def _analyze_single(raw_symbol, start, end, strategy, is_index, capital, output,
             click.echo(click.style('    最新信号: ', fg='white', bold=True) +
                        click.style(sig_display, fg=sig_color, bold=True))
 
-            headers = ['指标', '数值']
-            rows = _format_risk_report_rows(risk)
-            _print_table(headers, rows)
+            if show_detail_tables:
+                headers = ['指标', '数值']
+                rows = _format_risk_report_rows(risk)
+                _print_table(headers, rows)
 
-            trade_headers, trade_rows = _build_trades_detail_table(
-                risk.get('trades_df'))
-            if trade_rows:
-                _print_section('交易明细（买卖时间与盈亏）')
-                _print_table(trade_headers, trade_rows)
+                trade_headers, trade_rows = _build_trades_detail_table(
+                    risk.get('trades_df'))
+                if trade_rows:
+                    _print_section('交易明细（买卖时间与盈亏）')
+                    _print_table(trade_headers, trade_rows)
 
-            if charts:
-                click.echo(click.style(f'\n    生成的图表:', fg='white'))
-                for chart_name, chart_path in charts.items():
-                    click.echo(click.style(f'      - {chart_name}: {chart_path}', fg='green'))
 
         signal_score = ''
         signal_score_total = None
-        if verbose:
-            try:
-                from core.signal_score import compute_signal_score, combine_signals
-                comp = combine_signals(
-                    {sk: all_signals.get(sk) for sk in strategies_to_report})
-                info = compute_signal_score(df, comp)
-                signal_score = info['text']
-                signal_score_total = info['total']
-            except Exception:
-                signal_score = ''
+        try:
+            from core.signal_score import compute_signal_score, combine_signals
+            comp = combine_signals(
+                {sk: all_signals.get(sk) for sk in strategies_to_report})
+            info = compute_signal_score(df, comp)
+            signal_score = info['text']
+            signal_score_total = info['total']
+        except Exception:
+            signal_score = ''
 
         signal_reasons = {}
         for sk in strategies_to_report:
@@ -3168,6 +3729,18 @@ def _analyze_single(raw_symbol, start, end, strategy, is_index, capital, output,
             if val != 0:
                 signal_reasons[sk] = _latest_signal_reason_detail(
                     sk, df, sig)
+
+        signal_quality_tables = []
+        if verbose:
+            try:
+                record_list = [
+                    (sk, _strat_label(sk, strategy_map), symbol, df,
+                     all_signals.get(sk))
+                    for sk in strategies_to_report
+                ]
+                signal_quality_tables = _build_signal_quality_tables(record_list)
+            except Exception:
+                signal_quality_tables = []
 
         # 信号过滤：仅当主信号符合 -f 指定条件时才输出报告
         if filter_signal and not _match_filter(filter_signal, all_signals, all_risks):
@@ -3194,8 +3767,8 @@ def _analyze_single(raw_symbol, start, end, strategy, is_index, capital, output,
                     signal_reasons=signal_reasons,
                     stock_trend=stock_trend,
                     message=message,
+                    signal_quality_tables=signal_quality_tables,
                 )
-                click.echo(click.style(f'\n  HTML报告: {html_path}', fg='green'))
             except Exception as e:
                 click.echo(click.style(f'\n  HTML报告生成失败: {e}', fg='yellow'))
 
@@ -3222,6 +3795,7 @@ def _analyze_single(raw_symbol, start, end, strategy, is_index, capital, output,
             'all_charts': all_charts,
             'all_signals': all_signals,
             'signal_reasons': signal_reasons,
+            'signal_quality_tables': signal_quality_tables,
             'signal_score': signal_score,
             'signal_score_total': signal_score_total,
             'stock_trend': stock_trend,
@@ -3237,7 +3811,8 @@ def _analyze_single_worker(args):
     """多进程 worker：分析单只股票，捕获其控制台输出，返回 (raw_symbol, data, 输出文本)"""
     (raw_symbol, start, end, strategy, is_index, capital, output, output_file,
      batch_mode, cmd_params, mode, filter_signal, chart,
-     market_dates, verbose, message) = args
+     market_dates, verbose, message, buy_date, show_detail_tables,
+     switch_mask, swbuy_mask, swsell_mask) = args
     set_market_trade_dates_override(market_dates)
     buf = io.StringIO()
     data = None
@@ -3246,7 +3821,11 @@ def _analyze_single_worker(args):
             data = _analyze_single(raw_symbol, start, end, strategy, is_index, capital,
                                    output, output_file, batch_mode=batch_mode, cmd_params=cmd_params,
                                    mode=mode, filter_signal=filter_signal, chart=chart,
-                                   verbose=verbose, message=message)
+                                   verbose=verbose, message=message, buy_date=buy_date,
+                                   show_detail_tables=show_detail_tables,
+                                   switch_mask=switch_mask,
+                                   swbuy_mask=swbuy_mask,
+                                   swsell_mask=swsell_mask)
     except Exception as e:
         buf.write(f'\n  异常: {e}\n')
     return raw_symbol, data, buf.getvalue()
@@ -3288,11 +3867,10 @@ def _run_analyze_tasks(tasks, symbols, n_workers, per_stock_timeout=180):
     active = {}    # wid -> (task_idx, start_monotonic)
     done = set()
     results = [None] * total
-    progress = {'dots': 1}
+    progress = {'pct': 0}
     problems = []
 
     click.echo(click.style('  分析进度: ', fg='blue'), nl=False)
-    click.echo('.', nl=False)
     sys.stdout.flush()
 
     def _report(idx, data, out, timed_out=False):
@@ -3301,11 +3879,12 @@ def _run_analyze_tasks(tasks, symbols, n_workers, per_stock_timeout=180):
         done.add(idx)
         results[idx] = data
 
-        target_dots = max(1, int(len(done) / total * 20))
-        if target_dots > progress['dots']:
-            click.echo('.' * (target_dots - progress['dots']), nl=False)
+        target_pct = min(100, int(len(done) / total * 100) // 10 * 10)
+        while progress['pct'] < target_pct:
+            progress['pct'] += 10
+            click.echo(click.style(f'->{progress["pct"]}%', fg='blue'),
+                       nl=False)
             sys.stdout.flush()
-            progress['dots'] = target_dots
 
         if data is None:
             label = str(symbols[idx])
@@ -3697,7 +4276,6 @@ def _run_rotation_analysis(symbols, start, end, strategy, capital, output, outpu
             source=source, strategy=strategy, mode=mode, sharpe=sharpe, max_drawdown=max_dd,
             output=output, chart=chart
         )
-        click.echo(click.style(f'\n  组合报告: {html_path}', fg='green'))
     except Exception as e:
         click.echo(click.style(f'\n  组合报告生成失败: {e}', fg='yellow'))
 
@@ -4024,7 +4602,6 @@ def _run_portfolio_analysis(symbols, start, end, strategy, capital, output, outp
             source=source, strategy=strategy, mode=mode, sharpe=sharpe, max_drawdown=max_dd,
             output=output, chart=chart
         )
-        click.echo(click.style(f'\n  组合报告: {html_path}', fg='green'))
     except Exception as e:
         click.echo(click.style(f'\n  组合报告生成失败: {e}', fg='yellow'))
 
@@ -4352,14 +4929,13 @@ def _scan_single(symbol, strategy, capital=100000, enhance=0, verbose=False):
 
         signal_score = ''
         signal_score_total = None
-        if verbose:
-            try:
-                from core.signal_score import compute_signal_score
-                info = compute_signal_score(df, sig_series)
-                signal_score = info['text']
-                signal_score_total = info['total']
-            except Exception:
-                signal_score = ''
+        try:
+            from core.signal_score import compute_signal_score
+            info = compute_signal_score(df, sig_series)
+            signal_score = info['text']
+            signal_score_total = info['total']
+        except Exception:
+            signal_score = ''
 
         return {
             'symbol': symbol,
@@ -4425,15 +5001,14 @@ def _scan_multi(symbol, strategies, capital=100000, strat_enhance=None, verbose=
         total = sum(v for v in sig_map.values() if v is not None)
         signal_score = ''
         signal_score_total = None
-        if verbose:
-            try:
-                from core.signal_score import compute_signal_score, combine_signals
-                comp = combine_signals(sig_series_map)
-                info = compute_signal_score(df, comp)
-                signal_score = info['text']
-                signal_score_total = info['total']
-            except Exception:
-                signal_score = ''
+        try:
+            from core.signal_score import compute_signal_score, combine_signals
+            comp = combine_signals(sig_series_map)
+            info = compute_signal_score(df, comp)
+            signal_score = info['text']
+            signal_score_total = info['total']
+        except Exception:
+            signal_score = ''
         return {'symbol': symbol, 'latest_close': latest_close, 'signals': sig_map,
                 'signal_score': signal_score,
                 'signal_score_total': signal_score_total,
@@ -4554,6 +5129,9 @@ def _apply_scan_filters(stock_list, peplus=False):
 @_maxdrawdown_option
 @_limit_option
 @_message_option
+@_switch_option
+@_swbuy_option
+@_swsell_option
 @click.option('--strategy', '-g', default='boma', help='策略选择，多个策略用逗号分隔，all表示全部（默认boma）')
 @click.option('--symbol', '-s', default=None, help='指定股票代码/名称扫描（空格/逗号分隔）；多个代码按顺序独立执行；指定 -s 或 -sf 后仅分析这些股票')
 @click.option('--symbol-file', '-sf', default=None, help='从指定文件读取股票代码扫描（空格/逗号/换行分隔）；多个文件用逗号分隔，按文件依次独立执行；指定 -s 或 -sf 后仅分析这些股票')
@@ -4569,8 +5147,8 @@ def _apply_scan_filters(stock_list, peplus=False):
 @click.option('--random', is_flag=True, default=True, help='按 沪市主板:深市主板:创业板:科创板=6:5:5:2 比例随机抽取 30*N 只股票分析（默认；指定排序选项可覆盖）')
 @click.option('--peplus', is_flag=True, default=False, help='排除 PE 为负（亏损）的股票')
 @click.option('--notify', is_flag=True, default=False, help='对扫描出的 Top N 股票通过钉钉机器人发送买卖信号通知（含综合打分及观望极值）')
-@click.option('--verbose', is_flag=True, default=False, help='输出每日信号综合打分（10指标）')
-def scan_cmd(strategy, symbol, symbol_file, top, offset, min_volume, threads, sort_key, random, notify, src, peplus, atr_stop_ratio, verbose, limit, message):
+@click.option('--verbose', is_flag=True, default=False, help='额外输出观望极值等详细评分信息（综合打分始终输出）')
+def scan_cmd(strategy, symbol, symbol_file, top, offset, min_volume, threads, sort_key, random, notify, src, peplus, atr_stop_ratio, verbose, limit, message, switch_mask, swbuy_mask, swsell_mask):
     """股票筛选：重点输出符合要求或最佳的股票
 
     流程：获取股票列表 -> 筛选 -> 逐个运行策略（可用 -x 并行）-> 输出结果
@@ -4605,6 +5183,8 @@ def scan_cmd(strategy, symbol, symbol_file, top, offset, min_volume, threads, so
         random = False
     try:
         set_primary_source(src)
+        _set_condition_switches_cli(switch_mask)
+        _set_signal_masks_cli(swbuy_mask, swsell_mask)
         _set_maxdrawdown(atr_stop_ratio)
         _set_limit(limit)
         _scan_start = (datetime.now() - timedelta(days=_DEFAULT_PERIOD_DAYS)).strftime('%Y-%m-%d')
@@ -4841,8 +5421,7 @@ def scan_cmd(strategy, symbol, symbol_file, top, offset, min_volume, threads, so
             _print_section(f'多策略汇总信号表 - Top {top} {suffix}')
 
             headers = ['代码', '名称', '最新价格'] + strat_cols
-            if verbose:
-                headers.append('综合打分')
+            headers.append('综合打分')
             table_rows = []
             for i, r in enumerate(top_results, 1):
                 lc = r.get('latest_close')
@@ -4860,8 +5439,7 @@ def scan_cmd(strategy, symbol, symbol_file, top, offset, min_volume, threads, so
                     else:
                         cell = 'N/A'
                     row.append(cell)
-                if verbose:
-                    row.append(r.get('signal_score') or '—')
+                row.append(r.get('signal_score') or '—')
                 table_rows.append(row)
 
             _print_table(headers, table_rows, disable_numparse=True)
@@ -4882,8 +5460,7 @@ def scan_cmd(strategy, symbol, symbol_file, top, offset, min_volume, threads, so
             _print_section(f'扫描结果 - Top {top} {suffix}')
 
             headers = ['代码', '名称', '最新价格', '信号', '信号详情']
-            if verbose:
-                headers.append('综合打分')
+            headers.append('综合打分')
             table_rows = []
             for i, r in enumerate(top_results, 1):
                 lc = r.get('latest_close')
@@ -4891,8 +5468,7 @@ def scan_cmd(strategy, symbol, symbol_file, top, offset, min_volume, threads, so
                 sig_text = '买入' if r['signal'] > 0 else '卖出'
                 row = [r['symbol'], name_map.get(r['symbol'], r['symbol']),
                        price_str, sig_text, r.get('reason', '')]
-                if verbose:
-                    row.append(r.get('signal_score') or '—')
+                row.append(r.get('signal_score') or '—')
                 table_rows.append(row)
 
             _print_table(headers, table_rows, disable_numparse=True)
@@ -4923,7 +5499,6 @@ def scan_cmd(strategy, symbol, symbol_file, top, offset, min_volume, threads, so
                                                    report_filename=f'scan_{datetime.now().strftime("%m%d%H%M")}.html',
                                                    market_trend=_get_market_trend(),
                                                    message=message)
-            click.echo(click.style(f'  HTML报告已保存到: {html_path}', fg='green'))
         except Exception as e:
             click.echo(click.style(f'  保存HTML失败: {e}', fg='yellow'))
 
@@ -5297,7 +5872,7 @@ def _onestock_signal_exit_detail(sk, df, d, hold, market_state=None):
                 sell_kdj_base = kdj_death and kdj_d.iloc[pos] > 80
                 macd_bar_down = (pos > 0 and bar.iloc[pos] < bar.iloc[pos - 1])
                 price_below_ma5 = c < float(ma5.iloc[pos])
-                if (_apply_condition_groups(
+                if (_sell_conditions(
                         sell_kdj_base,
                         whitelist=[price_below_ma5, macd_bar_down,
                                    boll_near_upper],
@@ -5365,17 +5940,30 @@ def _latest_signal_reason_detail(sk, df, signals):
         return ''
     if val == 0:
         return ''
+    try:
+        forced_date = (getattr(signals, 'attrs', {}) or {}).get('forced_buy_date')
+        last_date = signals.index[-1].strftime('%Y-%m-%d')
+        if forced_date and forced_date == last_date:
+            return '指定日期强制买入'
+    except Exception:
+        pass
     if _strat_base(sk) == 'boma':
+        raw_val = None
         try:
             strat = _build_strategy_instance('boma', STRATEGY_MAP, 0)
             raw_signals = _generate_effective_signals(
                 strat, df, apply_market_regime=False,
-                apply_downloss_signal=False, attach_score=False)
+                apply_downloss_signal=False)
+            if raw_signals is not None and len(raw_signals) > 0:
+                raw_val = float(raw_signals.iloc[-1])
             parts = strat.latest_signal_reasons(df, raw_signals)
             if parts:
                 return '；'.join(parts)
         except Exception:
             pass
+        if raw_val == 0:
+            return '指定日期强制买入' if val > 0 else 'BOMA策略卖出信号'
+        return 'BOMA策略买入信号' if val > 0 else 'BOMA策略卖出信号'
     return _signal_reason(sk, val)
 
 
@@ -5396,6 +5984,7 @@ def _onestock_signal_entry_detail(sk, df, d):
             rsi6, rsi12 = calc_rsi(df, 6), calc_rsi(df, 12)
             rsi_order = rsi6.iloc[pos] > rsi12.iloc[pos]
             ma5 = pd.to_numeric(df['MA5'], errors='coerce')
+            ma10 = pd.to_numeric(df['MA10'], errors='coerce')
             price_above_ma5 = c > float(ma5.iloc[pos])
             rsi14 = _rsi14_values(df)
             kdj_k, kdj_d = _kdj_values(df)
@@ -5459,15 +6048,29 @@ def _onestock_signal_entry_detail(sk, df, d):
             mdi = pd.to_numeric(df['MINUS_DI'], errors='coerce')
             macd1_base = golden and dif.iloc[pos] >= 0
             macd1_whitelist = [
-                mkt_bull,
                 adx.iloc[pos] > 20 and pdi.iloc[pos] > mdi.iloc[pos],
                 price_above_ma5,
             ]
-            macd1 = _apply_condition_groups(
-                macd1_base, whitelist=macd1_whitelist, blacklist=[])
-            macd2 = (golden and dif.iloc[pos] < 0
-                     and rsi14.iloc[pos] < 40 and bias_range
-                     and adx.iloc[pos] < 25 and vol_ok)
+            macd1 = _buy_conditions(
+                macd1_base, whitelist=macd1_whitelist,
+                blacklist=[adx.iloc[pos] < 20])
+            macd2_golden_prev = (
+                pos >= 2
+                and dif.iloc[pos - 2] <= dea.iloc[pos - 2]
+                and dif.iloc[pos - 1] > dea.iloc[pos - 1])
+            macd2_base = macd2_golden_prev and dif.iloc[pos - 1] < 0
+            macd2_bar_up = (pos >= 2
+                            and bar.iloc[pos] > bar.iloc[pos - 1]
+                            and bar.iloc[pos - 1] > bar.iloc[pos - 2])
+            macd2_di_turn = (pos > 0
+                             and adx.iloc[pos] > 20
+                             and mdi.iloc[pos] < mdi.iloc[pos - 1]
+                             and pdi.iloc[pos] > pdi.iloc[pos - 1])
+            macd2 = _buy_conditions(
+                macd2_base,
+                whitelist=[macd2_bar_up, vol_ok, macd2_di_turn],
+                blacklist=[c < float(ma10.iloc[pos]),
+                           adx.iloc[pos] < 20])
             adxr = calc_adxr(df)
             cross_up = (pos > 0 and pdi.iloc[pos - 1] <= mdi.iloc[pos - 1]
                         and pdi.iloc[pos] > mdi.iloc[pos])
@@ -5491,10 +6094,14 @@ def _onestock_signal_entry_detail(sk, df, d):
                     >= (float(middle.iloc[pos])
                         - float(middle.iloc[pos - 1])))
             buy1 = lower_rebound
-            buy1_whitelist = [bar_ok, rsi_order, price_above_ma5,
-                              boll_whitelist]
+            buy1_whitelist = [
+                pos > 0 and bar.iloc[pos] > bar.iloc[pos - 1],
+                price_above_ma5,
+                adx.iloc[pos] > 20 and pdi.iloc[pos] > mdi.iloc[pos],
+                dif.iloc[pos] > 0,
+            ]
             reasons = []
-            if _apply_condition_groups(
+            if _buy_conditions(
                     buy1, whitelist=buy1_whitelist,
                     blacklist=[boll_blacklist]):
                 reasons.append('买入信号BOLL')
@@ -5515,7 +6122,7 @@ def _onestock_signal_entry_detail(sk, df, d):
                           and kdj_k.iloc[pos] > kdj_d.iloc[pos])
             buy_kdj_base = kdj_golden and kdj_k.iloc[pos] < 20
             macd_bar_up = (pos > 0 and bar.iloc[pos] > bar.iloc[pos - 1])
-            if (_apply_condition_groups(
+            if (_buy_conditions(
                     buy_kdj_base,
                     whitelist=[price_above_ma5, macd_bar_up,
                                boll_near_lower],
@@ -5590,6 +6197,10 @@ def _run_onestock_backtest(symbols, start_date, end_date, strat_keys, strat_enha
             df.attrs['symbol'] = sym
             df.attrs['ref_date'] = end_date
             df.attrs['limit_skip'] = (infer_asset_type(sym) != 'stock')
+            df.attrs['market_states_hs300'] = trend_by_code[
+                _HS300_INDEX_CODE].reindex(df.index, method='ffill')
+            df.attrs['market_states_zz1000'] = trend_by_code[
+                _ZZ1000_INDEX_CODE].reindex(df.index, method='ffill')
             sym_trend = _trend_for_symbol(sym)
             from core.signal_score import compute_signal_score_series
             sigs = {}
@@ -5725,8 +6336,23 @@ def _run_onestock_backtest(symbols, start_date, end_date, strat_keys, strat_enha
             return 0.0
         return cash / remaining
 
+    def _stock_trend_priority(df, d):
+        """涨势优先：返回 0=涨势，1=非涨势/未知。"""
+        states = df.attrs.get('stock_trend_states')
+        if states is None:
+            try:
+                states = classify_stock_trend_series(df)
+                df.attrs['stock_trend_states'] = states
+            except Exception:
+                return 1
+        try:
+            state = states.reindex(df.index, method='ffill').loc[d]
+        except Exception:
+            return 1
+        return 0 if state == '涨势' else 1
+
     def _pick_buy(d):
-        # 策略顺序优先；同一策略内按综合打分从高到低，打分相同按股票池顺序
+        # 策略顺序优先；同一策略内先选个股趋势涨势，再按综合打分从高到低
         for sk in source_keys:
             best = None
             for sym in symbols:
@@ -5744,8 +6370,9 @@ def _run_onestock_backtest(symbols, start_date, end_date, strat_keys, strat_enha
                         score = float(v)
                 except Exception:
                     score = 0.0
-                if best is None or score > best[0]:
-                    best = (score, sym, df)
+                key = (_stock_trend_priority(df, d), -score)
+                if best is None or key < best[0]:
+                    best = (key, sym, df)
             if best is not None:
                 return best[1], sk, best[2]
         return None
@@ -5949,7 +6576,6 @@ def _run_onestock_backtest(symbols, start_date, end_date, strat_keys, strat_enha
                         'alt="指数K线与权益曲线" '
                         'style="max-width:100%;border:1px solid #ddd;border-radius:4px;">'
                         '</div>')
-                    click.echo(click.style(f'\n  权益图表: {chart_path}', fg='green'))
                 else:
                     click.echo(click.style('  权益图表生成失败: 图片编码为空', fg='yellow'))
             else:
@@ -5992,10 +6618,21 @@ def _run_onestock_backtest(symbols, start_date, end_date, strat_keys, strat_enha
                                 'alt="个股K线与买卖信号" '
                                 'style="max-width:100%;border:1px solid #ddd;border-radius:4px;">'
                                 '</div>')
-                            click.echo(click.style(
-                                f'\n  个股K线图表: {stock_chart_path}', fg='green'))
             except Exception as e:
                 click.echo(click.style(f'  个股K线图表生成失败: {e}', fg='yellow'))
+
+    signal_quality_tables = []
+    if verbose:
+        try:
+            quality_records = []
+            for sk in source_keys:
+                for sym, (qdf, qsigs, _) in loaded.items():
+                    quality_records.append(
+                        (sk, _strat_label(sk), sym, qdf, qsigs.get(sk)))
+            signal_quality_tables = _build_signal_quality_tables(
+                quality_records)
+        except Exception:
+            signal_quality_tables = []
 
     html_path = None
     try:
@@ -6016,8 +6653,8 @@ def _run_onestock_backtest(symbols, start_date, end_date, strat_keys, strat_enha
             start_date, end_date, capital, tables=tables,
             report_filename=_report_filename,
             source_label=_format_sources(_sources),
-            charts_html=charts_html, message=message)
-        click.echo(click.style(f'\n  HTML报告已保存到: {html_path}', fg='green'))
+            charts_html=charts_html, message=message,
+            signal_quality_tables=signal_quality_tables)
     except Exception as e:
         click.echo(click.style(f'\n  HTML报告生成失败: {e}', fg='yellow'))
 
@@ -6044,6 +6681,9 @@ def _run_onestock_backtest(symbols, start_date, end_date, strat_keys, strat_enha
 @_maxdrawdown_option
 @_limit_option
 @_message_option
+@_switch_option
+@_swbuy_option
+@_swsell_option
 @click.option('--symbol', '-s', default=None, help='股票代码（与 -sf 至少指定一个）；多个代码用逗号/空格分隔，按代码依次独立执行')
 @click.option('--symbol-file', '-sf', default=None, help='从指定文件读取股票代码进行批量回测（空格/逗号/换行分隔）；多个文件用逗号分隔，按文件依次独立执行')
 @click.option('--random', is_flag=True, default=False, help='按 沪市主板:深市主板:创业板:科创板=6:5:5:2 比例随机抽取 100 只股票回测（忽略 -s 和 -sf），完成后将代码写入 report/random_<mmddHHMM>.txt')
@@ -6056,8 +6696,8 @@ def _run_onestock_backtest(symbols, start_date, end_date, strat_keys, strat_enha
 @click.option('--chart', is_flag=True, default=False, help='生成K线图等图形（默认仅输出表格报告）')
 @click.option('--fixcapital', is_flag=True, default=False, help='固定资金模式：每笔买入金额固定为 -c/N（N 见 -n）；现金不足时仍按该金额买入，剩余现金可为负')
 @click.option('--num-positions', '-n', default=1, type=click.IntRange(1, 100), help='同时持有的股票数量 N（默认1）；--fixcapital 时每只买入固定为 初始资金/N，否则为 可用资金/(N-当前持股数)')
-@click.option('--verbose', is_flag=True, default=False, help='backtest 时在 HTML 报告中增加指数K线与权益曲线单图')
-def backtest_cmd(symbol, symbol_file, random, strategy, start, end, duration, capital, output, chart, src, fixcapital, num_positions, verbose, atr_stop_ratio, limit, message):
+@click.option('--verbose', is_flag=True, default=False, help='backtest 时在 HTML 报告中增加指数K线、权益曲线单图及信号质量表')
+def backtest_cmd(symbol, symbol_file, random, strategy, start, end, duration, capital, output, chart, src, fixcapital, num_positions, verbose, atr_stop_ratio, limit, message, switch_mask, swbuy_mask, swsell_mask):
     """回测：持仓轮动流程（默认单持仓，-n 可同时持有 N 只）
 
     空仓/有空位时先按 -g 策略顺序，再按当日综合打分从高到低选择买入信号；持仓期间按对应策略卖出；
@@ -6087,6 +6727,8 @@ def backtest_cmd(symbol, symbol_file, random, strategy, start, end, duration, ca
 
     try:
         set_primary_source(src)
+        _set_condition_switches_cli(switch_mask)
+        _set_signal_masks_cli(swbuy_mask, swsell_mask)
         _set_fix_capital(fixcapital)
         _set_maxdrawdown(atr_stop_ratio)
         _set_limit(limit)
@@ -6511,7 +7153,6 @@ def backtest_cmd(symbol, symbol_file, random, strategy, start, end, duration, ca
                     tables=html_tables, report_filename=_combined_filename,
                     source_label=_format_sources(r.get('source') for r in batch_results),
                 )
-                click.echo(click.style(f'  HTML报告已保存到: {html_path}', fg='green'))
             except Exception as e:
                 click.echo(click.style(f'  HTML报告生成失败: {e}', fg='yellow'))
 
@@ -6588,7 +7229,6 @@ def backtest_cmd(symbol, symbol_file, random, strategy, start, end, duration, ca
                         source_label=_format_sources(
                             r.get('source') for r in _sym_results),
                     )
-                    click.echo(click.style(f'  HTML报告已保存到: {_sym_path}', fg='green'))
                 except Exception as e:
                     click.echo(click.style(f'  {_sym} HTML报告生成失败: {e}', fg='yellow'))
 
@@ -6713,7 +7353,6 @@ def backtest_cmd(symbol, symbol_file, random, strategy, start, end, duration, ca
                         symbol, strat_names, start_date, end_date),
                     source_label=src_used,
                 )
-                click.echo(click.style(f'  HTML报告已保存到: {html_path}', fg='green'))
             except Exception as e:
                 click.echo(click.style(f'  HTML报告生成失败: {e}', fg='yellow'))
 
@@ -6761,12 +7400,6 @@ def backtest_cmd(symbol, symbol_file, random, strategy, start, end, duration, ca
             _print_section('交易明细（买卖时间与盈亏）')
             _print_table(trade_headers, trade_rows)
 
-        # 图表路径
-        if chart_paths:
-            click.echo(click.style(f'\n    生成的图表:', fg='white'))
-            for chart_name, chart_path in chart_paths.items():
-                click.echo(click.style(f'      - {chart_name}: {chart_path}', fg='green'))
-
         # 生成 HTML 报告（含信号图表）
         charts_html = ''
         try:
@@ -6793,7 +7426,6 @@ def backtest_cmd(symbol, symbol_file, random, strategy, start, end, duration, ca
                     symbol, [sname], start_date, end_date),
                 source_label=src_used,
             )
-            click.echo(click.style(f'\n  HTML报告已保存到: {html_path}', fg='green'))
         except Exception as e:
             click.echo(click.style(f'  HTML报告生成失败: {e}', fg='yellow'))
 
@@ -6815,18 +7447,23 @@ def backtest_cmd(symbol, symbol_file, random, strategy, start, end, duration, ca
 @cli.command('compare')
 @_src_option
 @_maxdrawdown_option
+@_switch_option
+@_swbuy_option
+@_swsell_option
 @click.option('--symbol', '-s', required=True, help='股票代码（必需）')
 @click.option('--start', '-st', default=None, help='开始日期（默认180天前），格式: YYYYMMDD')
 @click.option('--end', '-e', default=None, help='结束日期，格式: YYYYMMDD')
 @click.option('--capital', '-c', default=100, type=float, help='初始资金（单位：万元，默认100万元）')
 @click.option('--chart', is_flag=True, default=False, help='生成策略对比图（默认仅输出表格报告）')
-def compare_cmd(symbol, start, end, capital, chart, src, atr_stop_ratio):
+def compare_cmd(symbol, start, end, capital, chart, src, atr_stop_ratio, switch_mask, swbuy_mask, swsell_mask):
     """策略对比：重点输出策略的对比结果
 
     流程：同时运行所有策略 -> 对比回测结果 -> 生成对比图表 -> 输出排名
     """
     try:
         set_primary_source(src)
+        _set_condition_switches_cli(switch_mask)
+        _set_signal_masks_cli(swbuy_mask, swsell_mask)
         _set_maxdrawdown(atr_stop_ratio)
         capital = capital * 10000  # -c 单位为万元，内部换算为元
         start_date, end_date = _parse_dates(start, end)
@@ -6955,7 +7592,6 @@ def compare_cmd(symbol, start, end, capital, chart, src, atr_stop_ratio):
             try:
                 compare_data = {_strat_label(sk): all_results[sk] for sk in ALL_STRATEGIES}
                 compare_path = chart_gen.plot_compare_strategies(compare_data)
-                click.echo(click.style(f'    策略对比图: {compare_path}', fg='green'))
             except Exception as e:
                 click.echo(click.style(f'    对比图生成失败: {e}', fg='yellow'))
 
@@ -7028,7 +7664,6 @@ def indicators_cmd(symbol, start, end, output, chart, src):
                 date_tag = _build_date_tag(start_date, end_date)
                 cg = ChartGenerator(output_dir='./output', prefix=f'{symbol}_indicators', date_tag=date_tag)
                 png_path = cg.plot_all_indicators(df, title=f'{symbol} 全部指标子图 ({start_date} ~ {end_date})')
-                click.echo(click.style(f'  因子K线图: {png_path}', fg='green'))
 
                 from datetime import datetime as dt
                 b64 = _img_to_b64(png_path)
@@ -7060,7 +7695,6 @@ h1 {{ color: #1a5276; }}
 </html>'''
                 with open(html_path, 'w', encoding='utf-8') as f:
                     f.write(html_doc)
-                click.echo(click.style(f'  HTML图表已保存到: {html_path}', fg='green'))
             except Exception as e:
                 click.echo(click.style(f'  因子图表生成失败: {e}', fg='yellow'))
 

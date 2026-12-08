@@ -258,12 +258,13 @@ def _source_fallback_chain(primary: str, start_date: str = None):
 
 
 def set_primary_source(src: str) -> None:
-    """设置首选数据源（'auto' / 'sina' / 'baostock' / 'eastmoney' / 'akshare'）；非法值回退为 'auto'"""
+    """设置首选数据源（'auto' / 'sina' / 'baostock' / 'eastmoney' / 'akshare'）；非法值回退为 'auto'。
+
+    auto 模式的测速延迟到真正需要访问网络时执行，避免数据库已完整缓存时仍发起网络请求。
+    """
     global _PRIMARY_SOURCE
     s = str(src).strip().lower()
     _PRIMARY_SOURCE = s if s in _SOURCES else 'auto'
-    if _PRIMARY_SOURCE == 'auto':
-        run_source_speed_test()
 
 
 def get_primary_source() -> str:
@@ -754,7 +755,13 @@ class DataFetcher:
             return df
 
         source = df.attrs.get('source')
-        factor_df = self._get_sina_adjust_factor(symbol, adjust_type)
+        try:
+            date_values = df['date'] if 'date' in df.columns else df.index
+            cache_after = pd.to_datetime(date_values).max()
+        except Exception:
+            cache_after = None
+        factor_df = self._get_sina_adjust_factor(
+            symbol, adjust_type, cache_after=cache_after)
         if factor_df.empty:
             logger.warning("复权因子获取失败，返回原始价格: %s", symbol)
             df.attrs['adjust'] = 'raw'
@@ -1434,36 +1441,79 @@ class DataFetcher:
     def _get_sina_adjust_factor(
         self,
         symbol: str,
-        adjust_type: str = 'qfq'
+        adjust_type: str = 'qfq',
+        cache_after=None
     ) -> pd.DataFrame:
         """
-        从新浪财经获取复权因子
+        优先从数据库读取复权因子，缺失或过期时从新浪获取并写回数据库。
 
         新浪复权因子接口返回累乘因子，格式:
         var sh600036qfq = {"total":32, "data": [{"d":"2026-07-10", "f":"1.0000"}, ...]}
 
-         前复权: 最新因子=1.0，历史因子逐渐增大，用于 price/factor 向下折算历史价格
-         后复权: 最早因子=1.0，最新因子逐渐增大，用于 price*factor 向上折算后续价格
+        前复权: 最新因子=1.0，历史因子逐渐增大，用于 price/factor 向下折算历史价格
+        后复权: 最早因子=1.0，最新因子逐渐增大，用于 price*factor 向上折算后续价格
 
         Args:
             symbol: 纯数字股票代码
             adjust_type: 'qfq' 或 'hfq'
+            cache_after: 分析数据最后日期；缓存更新时间早于该日期时刷新网络
 
         Returns:
             pd.DataFrame: 包含 [date, factor] 列，date 为索引
         """
         sina_code = self._get_sina_prefix(symbol)
+        cached_df = pd.DataFrame()
+        cached_updated = None
+
+        try:
+            from core.db import fetch_adjust_factors
+            rows = fetch_adjust_factors(symbol, adjust_type=adjust_type,
+                                        force=True)
+            if rows:
+                cdf = pd.DataFrame(rows, columns=[
+                    'date', 'factor', 'updated_at'])
+                cdf['date'] = pd.to_datetime(cdf['date'], errors='coerce')
+                cdf['factor'] = pd.to_numeric(cdf['factor'], errors='coerce')
+                cdf = cdf.dropna(subset=['date', 'factor'])
+                if not cdf.empty:
+                    updated = pd.to_datetime(
+                        cdf['updated_at'], errors='coerce').dropna()
+                    cached_updated = updated.max() if len(updated) else None
+                    cached_df = (cdf.drop(columns=['updated_at'])
+                                 .set_index('date').sort_index()[['factor']])
+                    fresh = cache_after is None
+                    if not fresh and cached_updated is not None:
+                        fresh = (pd.Timestamp(cached_updated).normalize()
+                                 >= pd.Timestamp(cache_after).normalize())
+                    if fresh:
+                        logger.info("使用数据库复权因子缓存: %s (%s, %d 个节点)",
+                                    symbol, adjust_type, len(cached_df))
+                        return cached_df
+                    logger.info("复权因子缓存早于分析结束日，刷新网络: %s (%s)",
+                                symbol, adjust_type)
+        except Exception as e:
+            logger.debug("读取复权因子缓存失败(%s): %s", symbol, e)
 
         try:
             logger.info("获取新浪复权因子: %s (%s)", sina_code, adjust_type)
             text = self._fetch_sina_adjust_factor_raw(symbol, adjust_type)
             df = self._parse_sina_adjust_factor_text(symbol, text)
-
+            if not df.empty:
+                try:
+                    from core.db import store_adjust_factors
+                    store_adjust_factors(
+                        symbol, list(df['factor'].items()),
+                        adjust_type=adjust_type, force=True)
+                except Exception as e:
+                    logger.warning("写入复权因子缓存失败(%s): %s", symbol, e)
             logger.info("获取复权因子成功: %s, 共 %d 个节点", symbol, len(df))
             return df
 
         except Exception as e:
             logger.error("获取复权因子失败: %s - %s", symbol, str(e))
+            if not cached_df.empty:
+                logger.warning("网络复权因子失败，使用数据库旧缓存: %s", symbol)
+                return cached_df
             return pd.DataFrame()
 
     def _apply_adjust_factor(

@@ -8,6 +8,7 @@
 
 import logging
 import random
+import time
 from datetime import timedelta
 
 import pandas as pd
@@ -155,22 +156,29 @@ def _recompute_breadth(dates):
     if not dates:
         return 0
     count = 0
-    try:
-        with get_connection(force=True) as conn:
-            if conn is None:
-                return 0
-            cursor = conn.cursor()
-            for d in dates:
-                try:
+    for d in dates:
+        done = False
+        for attempt in range(3):
+            try:
+                # 每个日期使用独立连接，避免单个存储过程超时后连接失效拖累后续日期
+                with get_connection(force=True, read_timeout=120) as conn:
+                    if conn is None:
+                        return count
+                    cursor = conn.cursor()
                     cursor.execute(
                         "CALL recompute_market_breadth(%s, 'ALL_A')",
                         (d.strftime('%Y-%m-%d'),))
-                    count += 1
-                except Exception as exc:
-                    logger.warning("重算市场广度失败 %s: %s", d.date(), exc)
-            conn.commit()
-    except Exception as exc:
-        logger.warning("连接数据库重算市场广度失败: %s", exc)
+                    conn.commit()
+                count += 1
+                done = True
+                break
+            except Exception as exc:
+                logger.warning("重算市场广度失败 %s（第%d次）: %s",
+                               d.date(), attempt + 1, exc)
+                if attempt < 2:
+                    time.sleep(1.0 * (attempt + 1))
+        if not done:
+            logger.warning("重算市场广度最终失败: %s", d.date())
     return count
 
 

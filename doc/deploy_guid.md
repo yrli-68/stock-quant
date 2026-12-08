@@ -166,6 +166,7 @@ mysql -u smit -p stock_quant < data/migrations/20261026_add_instrument_dimension
 mysql -u smit -p stock_quant < data/migrations/20261027_add_market_breadth_and_broad_index.sql
 mysql -u smit -p stock_quant < data/migrations/20261028_add_market_breadth_trigger.sql
 mysql -u smit -p stock_quant < data/migrations/20261028_breadth_trigger_all_columns.sql
+mysql -u smit -p stock_quant < data/migrations/20261206_add_instrument_cache.sql
 ```
 
 说明：
