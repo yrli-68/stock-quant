@@ -3,7 +3,7 @@
 """每日定时守护进程
 
 用法：
-    python3 daemon.py [-t HHMM[,HHMM...]] [-arg "ARGs"]
+    python3 daemon.py [-t HHMM[,HHMM...]] [-arg "ARGs"] [-arg2 "ARGs2"]
 
 选项：
     -t HHMM[,HHMM...]
@@ -11,9 +11,9 @@
                  省略时在 08:30 和 14:35 各执行一次；
                  周六、周日不执行
     -arg ARGs    传递给 analyze 的参数，默认
-                 "analyze -sf input/pool.txt -g boma --maxdrawdown 5 --notify"
-                 到达执行时间后，先运行 analyze，再运行
-                 "scan -sf input/pool.txt -g boma --notify"
+                 "analyze -sf input/pool.txt -g boma --maxdrawdown 5 --notify --notify-all"
+    -arg2 ARGs2  传递给 scan 的参数；省略时不执行第二条 scan 命令
+                 参数可写 "--random --limit -g boma --notify"，也可包含 scan"
 
 运行过程中，在终端输入 q 并回车即可退出守护进程（正在运行的子任务会被终止）。
 
@@ -21,6 +21,7 @@
     python3 daemon.py
     python3 daemon.py -t 0830,1430
     python3 daemon.py -t 1445 -arg "analyze -sf input/pool.txt -g all --notify"
+    python3 daemon.py -arg2 "--random --limit -g boma --notify"
 """
 
 import argparse
@@ -47,8 +48,7 @@ def _resolve_project_root():
 PROJECT_ROOT = _resolve_project_root()
 MAIN_PATH = os.path.join(PROJECT_ROOT, 'main.py')
 DEFAULT_RUN_TIMES = ('0830', '1435')
-DEFAULT_ARGS = ('analyze -sf input/pool.txt -g boma --maxdrawdown 3 --limit --notify')
-SCAN_ARGS = ('scan', '--random', '--limit', '--maxdrawdown', '3', '-g', 'boma', '--notify')
+DEFAULT_ARGS = ('analyze -sf input/pool.txt -g boma --maxdrawdown 3 --limit --notify --notify-all')
 POLL_SECONDS = 20
 
 
@@ -172,25 +172,39 @@ def main():
                              '省略时在 08:30、14:35 各执行一次')
     parser.add_argument('-arg', dest='main_args', default=DEFAULT_ARGS,
                         help=f'传递给 analyze 的参数（默认 "{DEFAULT_ARGS}"）')
+    parser.add_argument('-arg2', dest='scan_args', default=None,
+                        help='传递给 scan 的参数；省略时不执行第二条 scan 命令')
     args = parser.parse_args()
 
     os.chdir(PROJECT_ROOT)
     run_times = args.run_time if args.run_time else DEFAULT_RUN_TIMES
     main_args = shlex.split(args.main_args)
+    if (main_args and main_args[0] == 'analyze'
+            and '--notify' in main_args
+            and '--notify-all' not in main_args):
+        main_args.append('--notify-all')
     try:
         base_cmd = _build_main_cmd([])
     except Exception as exc:
         _log(f'无法启动: {exc}')
         return
     analyze_cmd = base_cmd + main_args
-    scan_cmd = base_cmd + list(SCAN_ARGS)
+    scan_cmd = None
+    if args.scan_args and str(args.scan_args).strip():
+        scan_args = shlex.split(args.scan_args)
+        if not scan_args or scan_args[0] != 'scan':
+            scan_args.insert(0, 'scan')
+        scan_cmd = base_cmd + scan_args
     run_time_labels = '、'.join(f'{t[:2]}:{t[2:]}' for t in run_times)
     run_times_set = set(run_times)
     ran_date = None
     ran_today = set()
     _log(f'守护进程已启动，每天 {run_time_labels} 执行:')
     _log(f'  1) {" ".join(analyze_cmd)}')
-    _log(f'  2) {" ".join(scan_cmd)}')
+    if scan_cmd:
+        _log(f'  2) {" ".join(scan_cmd)}')
+    else:
+        _log('  2) 未配置 -arg2，不执行 scan 命令')
     _log('提示: 在终端输入 q 并回车可退出守护进程')
 
     _start_quit_watcher()
@@ -207,6 +221,8 @@ def main():
             now_hhmm = now.strftime('%H%M')
             if now_hhmm in run_times_set and now_hhmm not in ran_today:
                 for label, cmd in (('analyze', analyze_cmd), ('scan', scan_cmd)):
+                    if cmd is None:
+                        continue
                     if _QUIT.is_set():
                         break
                     _run_cmd(cmd, label, now_hhmm)

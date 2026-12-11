@@ -33,16 +33,10 @@ market_trend_index = "000300.SH"
 
 [tool.stock-quant.service]
 SQ_RUN_TIME = "1445"
-SQ_STRATEGY = "boll,macd"
+SQ_STRATEGY = "boma"
 
 [tool.stock-quant.thresholds]
-MAX_RSI_THRESHOLD = 85
-MIN_RSI_THRESHOLD = 65
 PE_THRESHOLD = 100
-BOLL_SQUEEZE_SCALE = 0.01
-BOLL_EXTRAWIDE_SCALE = 3
-EMA60_CHECK = 0
-ADX_CHECK = 0
 
 [tool.stock-quant.boma]
 "买入信号BOLL" = 1

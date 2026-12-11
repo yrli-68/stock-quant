@@ -294,6 +294,16 @@ def calc_wr(df, period=14):
     return (high_n - df['close']) / (high_n - low_n) * -100
 
 
+def calc_clv(df):
+    """CLV = (2*close - high - low) / (high - low)，高低价相等时返回 NaN。"""
+    close = pd.to_numeric(df['close'], errors='coerce')
+    high = pd.to_numeric(df['high'], errors='coerce')
+    low = pd.to_numeric(df['low'], errors='coerce')
+    rng = high - low
+    clv = (2.0 * close - high - low) / rng.where(rng != 0)
+    return clv.replace([np.inf, -np.inf], np.nan)
+
+
 def calc_volume_ma(df, period=5):
     """成交量均线"""
     return df['volume'].rolling(window=period).mean()
@@ -631,6 +641,8 @@ def add_all_indicators(df):
     df['OBV'] = calc_obv(df)
     df['CCI20'] = calc_cci(df, 20)
     df['WR14'] = calc_wr(df, 14)
+    df['CLV'] = calc_clv(df)
+    df['CLV_MA5'] = df['CLV'].rolling(5).mean()
     df['VOL_MA5'] = calc_volume_ma(df, 5)
     df['VWAP'] = calc_vwap(df)
     df['HV20'] = calc_historical_volatility(df, 20)

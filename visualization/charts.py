@@ -668,11 +668,6 @@ class ChartGenerator:
 
     # 策略 → 指标子图类型
     STRATEGY_INDICATOR_TYPE = {
-        'ma1030': 'ma',
-        'macd': 'macd',
-        'macd1': 'macd',
-        'boll': 'boll',
-        'kdj': 'kdj',
         'sar': 'sar',
         'quality_value': 'quality_value',
     }
@@ -680,7 +675,7 @@ class ChartGenerator:
     def _indicator_base_key(self, key):
         """去掉增强级后缀得到基础策略 key（增强变体共用同指标子图）
 
-        基础键本身可能以数字结尾（如 'ma1030'），故优先精确匹配已知基础键，
+        基础键可能带后缀，故优先精确匹配已知基础键，
         否则在已知基础键中取最长前缀并校验其余部分为数字。
         """
         key = str(key)
@@ -1179,32 +1174,36 @@ class ChartGenerator:
     def plot_index_equity_with_trades(self, index_df, equity_curve, trades,
                                       title='指数K线与权益曲线', save_path=None,
                                       trend_states=None, index_frames=None):
-        """单图叠加：指数K线 + 权益曲线（次坐标轴）+ 买卖三角标记。
-
-        只使用一个 mplfinance panel，不生成成交量/指标/权益子图。
-        """
+        """按纵向分区绘制权益、指数K线和趋势：权益/中证1000K/趋势/沪深300K。"""
         if save_path is None:
             save_path = self._get_save_path('index_equity.png')
         if index_df is None or len(index_df) == 0:
             raise ValueError('指数数据为空')
 
-        df = index_df.copy()
-        if not isinstance(df.index, pd.DatetimeIndex):
-            if 'date' in df.columns:
-                df = df.set_index('date')
-            df.index = pd.to_datetime(df.index)
-        df = df.sort_index()
+        def _standardize(frame):
+            if frame is None or len(frame) == 0:
+                return None
+            df = frame.copy()
+            if not isinstance(df.index, pd.DatetimeIndex):
+                if 'date' in df.columns:
+                    df = df.set_index('date')
+                df.index = pd.to_datetime(df.index)
+            rename = {}
+            for old, new in (('open', 'Open'), ('high', 'High'),
+                             ('low', 'Low'), ('close', 'Close')):
+                if old in df.columns and new not in df.columns:
+                    rename[old] = new
+            if rename:
+                df = df.rename(columns=rename)
+            if not all(c in df.columns for c in
+                       ('Open', 'High', 'Low', 'Close')):
+                return None
+            return df.sort_index()
 
-        rename_map = {}
-        for old_col, new_col in (('open', 'Open'), ('high', 'High'),
-                                 ('low', 'Low'), ('close', 'Close')):
-            if old_col in df.columns and new_col not in df.columns:
-                rename_map[old_col] = new_col
-        if rename_map:
-            df = df.rename(columns=rename_map)
-        for col in ('Open', 'High', 'Low', 'Close'):
-            if col not in df.columns:
-                raise ValueError(f'缺少必要列: {col}')
+        base = _standardize(index_df)
+        if base is None:
+            raise ValueError('缺少必要列: Open/High/Low/Close')
+        timeline = base.index
 
         if isinstance(equity_curve, pd.Series):
             eq = equity_curve.copy()
@@ -1212,271 +1211,241 @@ class ChartGenerator:
             eq = pd.Series(list(equity_curve or []))
         if not isinstance(eq.index, pd.DatetimeIndex):
             eq.index = pd.to_datetime(eq.index)
-        eq = eq.sort_index().reindex(df.index, method='ffill')
+        eq = eq.sort_index().reindex(timeline, method='ffill')
 
-        eq_plot = mpf.make_addplot(eq, panel=0, secondary_y=True,
-                                   color=COLOR_BLUE, width=1.5,
-                                   ylabel='权益', label='权益')
-        mc = mpf.make_marketcolors(up=COLOR_UP, down=COLOR_DOWN,
-                                   edge='inherit', wick='inherit', alpha=0.9)
-        style = mpf.make_mpf_style(
-            marketcolors=mc, gridstyle=':', gridcolor='#e0e0e0',
-            facecolor=COLOR_BG, figcolor=COLOR_BG, y_on_right=False,
-            rc={'font.sans-serif': [FP_REGULAR.get_name(), 'DejaVu Sans'],
-                'axes.unicode_minus': False})
+        frames = {}
+        for key, frame in (index_frames or {}).items():
+            item = _standardize(frame)
+            if item is None:
+                continue
+            key_text = str(key)
+            if key_text in ('中证1000', '沪深300'):
+                label = key_text
+            elif '000852' in key_text:
+                label = '中证1000'
+            elif '000300' in key_text:
+                label = '沪深300'
+            else:
+                label = key_text
+            frames[label] = item
+        if '中证1000' not in frames:
+            frames['中证1000'] = base
+        if '沪深300' not in frames:
+            frames['沪深300'] = base
 
-        fig, axes = mpf.plot(
-            df, type='candle', style=style, addplot=[eq_plot], volume=False,
-            returnfig=True, figsize=(16, 7),
-            warn_too_much_data=len(df) + 1,
-            datetime_format='%y-%m', xrotation=0)
+        trend_map = {}
+        if isinstance(trend_states, pd.Series):
+            trend_map['中证1000'] = trend_states
+        elif isinstance(trend_states, dict):
+            for key, value in trend_states.items():
+                trend_map[str(key)] = value
+        else:
+            for item in trend_states or []:
+                if isinstance(item, (list, tuple)) and len(item) == 2:
+                    trend_map[str(item[0])] = item[1]
+                elif isinstance(item, pd.Series):
+                    trend_map['中证1000'] = item
 
-        ax = axes[0]
-        eq_ax = axes[1]
+        fig = plt.figure(figsize=(16, 5.76), facecolor=COLOR_BG)
+        grid = fig.add_gridspec(5, 1, height_ratios=[3, 3, 0.5, 0.5, 3],
+                                hspace=0.0)
+        ax_eq = fig.add_subplot(grid[0])
+        ax_zz_k = fig.add_subplot(grid[1], sharex=ax_eq)
+        ax_zz_t = fig.add_subplot(grid[2], sharex=ax_eq)
+        ax_hs_t = fig.add_subplot(grid[3], sharex=ax_eq)
+        ax_hs_k = fig.add_subplot(grid[4], sharex=ax_eq)
+        axes = [ax_eq, ax_zz_k, ax_zz_t, ax_hs_t, ax_hs_k]
+        for i, ax in enumerate(axes):
+            ax.set_facecolor(COLOR_BG)
+            ax.set_axisbelow(True)
+            ax.grid(False)
+            # 仅保留最外框，移除各纵向分区之间的水平分隔线
+            ax.spines['top'].set_visible(i == 0)
+            ax.spines['bottom'].set_visible(i == len(axes) - 1)
 
-        # x 轴刻度对齐到“每月首个交易日”（YY-MM，自适应间隔避免重叠）
+        x_pos = np.arange(len(timeline))
+        ax_eq.plot(x_pos, eq.to_numpy(dtype=float), color=COLOR_BLUE,
+                   linewidth=1.5, label='权益', zorder=3)
+        ax_eq.set_ylabel('权益(万元)', fontproperties=FP_REGULAR)
+        ax_eq.yaxis.set_major_formatter(
+            mticker.FuncFormatter(lambda x, _: f'{x / 10000:,.0f}'))
+
+        # 标注权益曲线起点、最高点、最低点、终点
         try:
-            from matplotlib.ticker import FixedLocator, FixedFormatter
-            tick_pos, tick_labels = _adaptive_month_ticks(df.index, fig_width_in=16, fontsize=10)
-            if tick_pos:
-                ax.xaxis.set_major_locator(FixedLocator(tick_pos))
-                ax.xaxis.set_major_formatter(FixedFormatter(tick_labels))
-        except Exception:
-            pass
-
-        # 彩色（激活指数）K线置于灰色背景K线之上
-        for coll in ax.collections:
-            coll.set_zorder(3)
-
-        def _pos(date):
-            ts = pd.Timestamp(date).normalize()
-            pos = df.index.get_indexer([ts], method='ffill')[0]
-            return None if pos < 0 else int(pos)
-
-        seen_buy, seen_sell = set(), set()
-        for t in trades or []:
-            pos = _pos(t.get('entry_date'))
-            if pos is not None and pos not in seen_buy:
-                y = float(df['Low'].iloc[pos]) * 0.995
-                ax.scatter([pos], [y], marker='^', s=45, color=COLOR_UP,
-                           edgecolors=COLOR_UP, zorder=6, clip_on=True)
-                ax.annotate(str(t.get('symbol') or ''), xy=(pos, y),
-                            xytext=(0, -12), textcoords='offset points',
-                            ha='center', va='top', fontsize=8, color=COLOR_UP,
-                            fontproperties=FP_REGULAR, zorder=7,
-                            bbox=dict(boxstyle='round,pad=0.15', fc='white',
-                                      ec='none', alpha=0.75))
-                seen_buy.add(pos)
-            pos = _pos(t.get('exit_date'))
-            if pos is not None and pos not in seen_sell:
-                y = float(df['High'].iloc[pos]) * 1.005
-                ax.scatter([pos], [y], marker='v', s=45, color=COLOR_DOWN,
-                           edgecolors=COLOR_DOWN, zorder=6, clip_on=True)
-                ax.annotate(str(t.get('symbol') or ''), xy=(pos, y),
-                            xytext=(0, 10), textcoords='offset points',
-                            ha='center', va='bottom', fontsize=8,
-                            color=COLOR_DOWN, fontproperties=FP_REGULAR,
-                            zorder=7,
-                            bbox=dict(boxstyle='round,pad=0.15', fc='white',
-                                      ec='none', alpha=0.75))
-                seen_sell.add(pos)
-
-        # 分区显示：指数K线放在下方，权益曲线放在上方，避免二者交叉。
-        try:
-            buy_lows = []
-            for t in (trades or []):
-                pos = _pos(t.get('entry_date'))
-                if pos is not None:
-                    buy_lows.append(float(df['Low'].iloc[pos]) * 0.995)
-            px_min = float(df['Low'].min())
-            px_max = float(df['High'].max())
-            if index_frames:
-                for frame in index_frames.values():
-                    if frame is None or len(frame) == 0:
-                        continue
-                    fdf = frame.copy()
-                    low_col = 'Low' if 'Low' in fdf.columns else 'low'
-                    high_col = 'High' if 'High' in fdf.columns else 'high'
-                    if low_col in fdf.columns:
-                        px_min = min(px_min, float(fdf[low_col].min()))
-                    if high_col in fdf.columns:
-                        px_max = max(px_max, float(fdf[high_col].max()))
-            if buy_lows:
-                px_min = min(px_min, min(buy_lows))
-            if px_max <= px_min:
-                px_max = px_min + max(abs(px_min) * 0.02, 1.0)
-            k_lo, k_hi = 0.12, 0.72
-            k_span = (px_max - px_min) / (k_hi - k_lo)
-            k_ymin = px_min - k_lo * k_span
-            ax.set_ylim(k_ymin, k_ymin + k_span)
-
-            # 权益轴自动设置：曲线位于上部约 1/3 区域，允许与K线少量重叠
             eq_valid = eq.dropna()
             if len(eq_valid) > 0:
-                eq_min = float(eq_valid.min())
-                eq_max = float(eq_valid.max())
-                e_lo, e_hi = 0.64, 0.97
-                span = max((eq_max - eq_min) / (e_hi - e_lo),
-                           abs(eq_min) * 0.05, 1.0) * 1.08
-                eq_lower = eq_min - e_lo * span
-                eq_ax.set_ylim(eq_lower, eq_lower + span)
-            else:
-                eq_ax.set_ylim(-1_000_000, 2_000_000)
-            eq_ax.yaxis.set_major_formatter(
-                mticker.FuncFormatter(lambda x, _: f'{x / 10000:,.0f}'))
-
-        # 标注权益曲线起点/终点（单位：万元，保留 2 位小数）
-            if len(eq_valid) > 0:
-                first_idx = eq.first_valid_index()
-                last_idx = eq.last_valid_index()
-                points = []
-                if first_idx is not None:
-                    points.append((first_idx, '起点', (8, 10), 'left'))
-                if last_idx is not None and last_idx != first_idx:
-                    points.append((last_idx, '终点', (-8, 10), 'right'))
+                first_idx = eq_valid.index[0]
+                last_idx = eq_valid.index[-1]
+                high_idx = eq_valid.idxmax()
+                low_idx = eq_valid.idxmin()
+                points = [
+                    (first_idx, '起点', (8, 10), 'left'),
+                    (high_idx, '最高', (0, -12), 'center'),
+                    (low_idx, '最低', (0, 12), 'center'),
+                    (last_idx, '终点', (-8, 10), 'right'),
+                ]
                 for idx, label, offset, ha in points:
                     try:
-                        pos = int(df.index.get_loc(idx))
+                        pos = int(timeline.get_loc(idx))
                         val = float(eq.loc[idx])
                     except Exception:
                         continue
                     if pd.isna(val):
                         continue
-                    eq_ax.annotate(
-                        f'{label} {val / 10000:.2f}',
-                        xy=(pos, val), xytext=offset, textcoords='offset points',
-                        ha=ha, va='bottom', fontsize=9, color=COLOR_BLUE,
-                        fontproperties=FP_REGULAR, zorder=8,
+                    ax_eq.scatter([pos], [val], s=28, color=COLOR_BLUE,
+                                  zorder=8, clip_on=True)
+                    ax_eq.annotate(
+                        f'{label} {val / 10000:.2f}万',
+                        xy=(pos, val), xytext=offset,
+                        textcoords='offset points', ha=ha,
+                        va='bottom' if offset[1] >= 0 else 'top',
+                        fontsize=8, color=COLOR_BLUE,
+                        fontproperties=FP_REGULAR, zorder=9,
                         bbox=dict(boxstyle='round,pad=0.2', fc='white',
                                   ec='none', alpha=0.8))
         except Exception:
             pass
 
-        if index_frames:
-            try:
-                pos_map = {d: i for i, d in enumerate(df.index)}
-                wick_segments = []
-                body_patches = []
-                for frame in index_frames.values():
-                    if frame is None or len(frame) == 0:
+        def _draw_candles(ax, frame, label):
+            if frame is None:
+                ax.text(0.5, 0.5, f'{label} 数据为空', ha='center',
+                        va='center', transform=ax.transAxes,
+                        fontproperties=FP_REGULAR, color='#7f8c8d')
+                return
+            pos_map = {pd.Timestamp(d).normalize(): i
+                       for i, d in enumerate(timeline)}
+            lows, highs = [], []
+            for date, row in frame.iterrows():
+                pos = pos_map.get(pd.Timestamp(date).normalize())
+                if pos is None:
+                    continue
+                try:
+                    o = float(row['Open'])
+                    h = float(row['High'])
+                    lo = float(row['Low'])
+                    c = float(row['Close'])
+                except Exception:
+                    continue
+                if any(pd.isna(v) for v in (o, h, lo, c)):
+                    continue
+                color = COLOR_UP if c >= o else COLOR_DOWN
+                ax.vlines(pos, lo, h, color=color, linewidth=0.7, zorder=2)
+                bottom = min(o, c)
+                height = abs(c - o)
+                if height <= 0:
+                    height = max((h - lo) * 0.01, 1e-9)
+                ax.add_patch(Rectangle(
+                    (pos - 0.3, bottom), 0.6, height,
+                    facecolor=color, edgecolor=color, alpha=0.9, zorder=3))
+                lows.append(lo)
+                highs.append(h)
+            if lows and highs:
+                lo, hi = min(lows), max(highs)
+                pad = (hi - lo) * 0.05 if hi > lo else max(abs(lo) * 0.01, 1.0)
+                ax.set_ylim(lo - pad, hi + pad)
+            ax.set_ylabel(f'{label}点位', fontproperties=FP_REGULAR)
+
+        _draw_candles(ax_zz_k, frames.get('中证1000'), '中证1000')
+        _draw_candles(ax_hs_k, frames.get('沪深300'), '沪深300')
+
+        def _draw_trend(ax, states, label):
+            ax.set_ylim(-0.5, 0.5)
+            ax.set_yticks([])
+            ax.tick_params(labelleft=False)
+            if states is None or len(states) == 0:
+                ax.text(0.5, 0.5, f'{label} 数据为空', ha='center',
+                        va='center', transform=ax.transAxes,
+                        fontproperties=FP_REGULAR, color='#7f8c8d')
+                return
+            aligned = states.reindex(timeline, method='ffill')
+            colors = {'涨势': COLOR_UP, '跌势': COLOR_DOWN,
+                      '震荡': COLOR_GRAY}
+            segments, seg_colors = [], []
+            start_i = 0
+            prev = aligned.iloc[0]
+            for i in range(1, len(aligned) + 1):
+                if i < len(aligned) and aligned.iloc[i] == prev:
+                    continue
+                segments.append([(start_i - 0.5, 0), (i - 0.5, 0)])
+                seg_colors.append(colors.get(str(prev), COLOR_GRAY))
+                if i < len(aligned):
+                    start_i = i
+                    prev = aligned.iloc[i]
+            if segments:
+                coll = LineCollection(segments, colors=seg_colors,
+                                      linewidths=9, zorder=3)
+                coll.set_capstyle('butt')
+                ax.add_collection(coll)
+
+        _draw_trend(ax_zz_t, trend_map.get('中证1000'), '中证1000趋势')
+        _draw_trend(ax_hs_t, trend_map.get('沪深300'), '沪深300趋势')
+
+        def _draw_markers(ax, frame, label):
+            if frame is None:
+                return
+            pos_map = {pd.Timestamp(d).normalize(): i
+                       for i, d in enumerate(timeline)}
+            seen_buy, seen_sell = set(), set()
+            for t in trades or []:
+                trade_label = str(t.get('index_label') or '')
+                if trade_label and trade_label != label:
+                    continue
+                for date_key, side, marker, color, offset in (
+                        ('entry_date', 'buy', '^', COLOR_UP, -12),
+                        ('exit_date', 'sell', 'v', COLOR_DOWN, 10)):
+                    pos = pos_map.get(pd.Timestamp(t.get(date_key)).normalize())
+                    if pos is None:
                         continue
-                    fdf = frame.copy()
-                    rename = {}
-                    for old, new in (('open', 'Open'), ('high', 'High'),
-                                     ('low', 'Low'), ('close', 'Close')):
-                        if old in fdf.columns and new not in fdf.columns:
-                            rename[old] = new
-                    if rename:
-                        fdf = fdf.rename(columns=rename)
-                    if not all(c in fdf.columns for c in
-                               ('Open', 'High', 'Low', 'Close')):
+                    seen = seen_buy if side == 'buy' else seen_sell
+                    if pos in seen:
                         continue
-                    for d, row in fdf.iterrows():
-                        pos = pos_map.get(d)
-                        if pos is None:
+                    seen.add(pos)
+                    try:
+                        idx = int(frame.index.get_indexer(
+                            [timeline[pos]], method='ffill')[0])
+                        if idx < 0:
                             continue
-                        o = float(row['Open'])
-                        h = float(row['High'])
-                        lo = float(row['Low'])
-                        c = float(row['Close'])
-                        wick_segments.append([(pos, lo), (pos, h)])
-                        body_lo = min(o, c)
-                        body_h = max(abs(c - o), (h - lo) * 0.01, 1e-9)
-                        body_patches.append(Rectangle(
-                            (pos - 0.3, body_lo), 0.6, body_h))
-                if wick_segments:
-                    ax.add_collection(LineCollection(
-                        wick_segments, colors='#9e9e9e', linewidths=0.6,
-                        zorder=2, clip_on=True))
-                if body_patches:
-                    ax.add_collection(PatchCollection(
-                        body_patches, facecolor='#9e9e9e',
-                        edgecolor='#9e9e9e', alpha=0.85,
-                        zorder=2, clip_on=True))
-            except Exception:
-                pass
+                        if side == 'buy':
+                            y = float(frame['Low'].iloc[idx]) * 0.995
+                        else:
+                            y = float(frame['High'].iloc[idx]) * 1.005
+                    except Exception:
+                        continue
+                    ax.scatter([pos], [y], marker=marker, s=45, color=color,
+                               edgecolors=color, zorder=6, clip_on=True)
+                    ax.annotate(str(t.get('symbol') or ''), xy=(pos, y),
+                                xytext=(0, offset), textcoords='offset points',
+                                ha='center',
+                                va='top' if side == 'buy' else 'bottom',
+                                fontsize=8, color=color,
+                                fontproperties=FP_REGULAR, zorder=7,
+                                bbox=dict(boxstyle='round,pad=0.15',
+                                          fc='white', ec='none', alpha=0.75))
 
+        _draw_markers(ax_zz_k, frames.get('中证1000'), '中证1000')
+        _draw_markers(ax_hs_k, frames.get('沪深300'), '沪深300')
 
-        # 在 K 线图底部与 X 轴之间绘制大盘趋势粗线（上下两部分：上=中证1000，下=沪深300）
-        trend_entries = []
-        if trend_states is not None:
-            if isinstance(trend_states, pd.Series):
-                trend_entries = [(None, trend_states)]
-            elif isinstance(trend_states, dict):
-                trend_entries = [(str(k), v) for k, v in trend_states.items()]
-            else:
-                for item in trend_states:
-                    if isinstance(item, (list, tuple)) and len(item) == 2:
-                        trend_entries.append((item[0], item[1]))
-                    elif isinstance(item, pd.Series):
-                        trend_entries.append((None, item))
-        if trend_entries:
-            try:
-                trend_colors = {
-                    '涨势': COLOR_UP,
-                    '跌势': COLOR_DOWN,
-                    '震荡': COLOR_GRAY,
-                }
-                xmin, xmax = ax.get_xlim()
-                if xmax > xmin:
-                    n = len(trend_entries)
-                    base_y, dy = 0.035, 0.045
-                    for idx, (label, states) in enumerate(trend_entries):
-                        if states is None or len(states) == 0:
-                            continue
-                        y = base_y + (n - 1 - idx) * dy
-                        aligned = states.reindex(df.index, method='ffill')
-                        segments, colors = [], []
-                        start = 0
-                        prev = aligned.iloc[0]
-                        for i in range(1, len(aligned) + 1):
-                            changed = (i == len(aligned)
-                                       or aligned.iloc[i] != prev)
-                            if not changed:
-                                continue
-                            x0 = (start - 0.5 - xmin) / (xmax - xmin)
-                            x1 = (i - 0.5 - xmin) / (xmax - xmin)
-                            x0, x1 = max(0.0, x0), min(1.0, x1)
-                            if x1 > x0:
-                                segments.append([(x0, y), (x1, y)])
-                                colors.append(trend_colors.get(str(prev), COLOR_GRAY))
-                            if i < len(aligned):
-                                start = i
-                                prev = aligned.iloc[i]
-                        if segments:
-                            coll = LineCollection(
-                                segments, colors=colors, linewidths=6,
-                                transform=ax.transAxes, clip_on=False, zorder=10)
-                            coll.set_capstyle('butt')
-                            ax.add_collection(coll)
-                        if label:
-                            ax.text(0.004, y + 0.008, str(label),
-                                    transform=ax.transAxes, ha='left', va='bottom',
-                                    fontsize=7, color='#555555', zorder=11,
-                                    fontproperties=FP_REGULAR,
-                                    bbox=dict(boxstyle='round,pad=0.12',
-                                              fc='white', ec='none', alpha=0.75))
-            except Exception:
-                pass
-
-        ax.set_ylabel('指数点位', fontproperties=FP_REGULAR)
-        eq_ax.set_ylabel('权益(万元)', fontproperties=FP_REGULAR)
-
-        for a in axes:
-            for label in (a.get_xticklabels() + a.get_yticklabels()):
+        try:
+            from matplotlib.ticker import FixedLocator, FixedFormatter
+            tick_pos, tick_labels = _adaptive_month_ticks(
+                timeline, fig_width_in=16, fontsize=10)
+            if tick_pos:
+                for ax in axes:
+                    ax.xaxis.set_major_locator(FixedLocator(tick_pos))
+                    ax.xaxis.set_major_formatter(FixedFormatter(tick_labels))
+                    ax.grid(True, axis='x', color='#d9d9d9',
+                            linestyle=':', linewidth=0.8, zorder=0)
+        except Exception:
+            pass
+        for ax in axes[:-1]:
+            ax.tick_params(labelbottom=False)
+        for ax in axes:
+            ax.set_xlim(-1, len(timeline))
+            for label in (ax.get_xticklabels() + ax.get_yticklabels()):
                 label.set_fontproperties(FP_REGULAR)
 
-        main_title, date_label = title, ''
-        if '（' in title and title.rstrip().endswith('）'):
-            main_title, tail = title.rsplit('（', 1)
-            date_label = '（' + tail
-        fig.text(0.5, 0.98, main_title, ha='center', va='top',
-                 fontsize=12, fontproperties=FP_BOLD)
-        if date_label:
-            fig.text(0.5, 0.952, date_label, ha='center', va='top',
-                     fontsize=9, fontproperties=FP_REGULAR)
         try:
-            fig.subplots_adjust(left=0.06, right=0.93, top=0.91, bottom=0.14)
+            fig.subplots_adjust(left=0.06, right=0.94, top=0.98, bottom=0.06)
         except Exception:
             pass
         fig.savefig(save_path, dpi=150, bbox_inches='tight', facecolor=COLOR_BG)
@@ -1490,7 +1459,7 @@ class ChartGenerator:
 
         结构（不含成交量/ADL 子图）:
         - panel 0: K线（含 MA 曲线图例、买卖点标注）及上方权益曲线（次坐标轴）
-        - panel 1..N: 各策略指标子图（ma1030/macd/rsi/kdj 等），买卖点标注在各自指标子图
+        - panel 1..N: 各策略指标子图（sar/quality_value 等），买卖点标注在各自指标子图
 
         Parameters
         ----------
@@ -1983,7 +1952,7 @@ class ChartGenerator:
         Parameters
         ----------
         results_dict : dict
-            策略名称到回测结果的映射，如 {'MA交叉': result1, 'MACD': result2}
+            策略名称到回测结果的映射，如 {'BOMA': result1, 'SAR': result2}
             每个 result 需包含 'equity_curve' 键
         save_path : str, 保存路径
 

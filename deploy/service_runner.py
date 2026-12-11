@@ -12,7 +12,7 @@ Stock Quant 日常监控服务
 
 可通过环境变量覆盖：
     SQ_RUN_TIME   每日执行时刻（hhmm，默认 1450）
-    SQ_STRATEGY   -g 策略（默认 all）
+    SQ_STRATEGY   -g 策略（默认 boma）
     SQ_WATCHLIST  股票池文件（默认 input/favs.txt）
 """
 import os
@@ -29,7 +29,7 @@ from core.config import load_config
 
 SERVICE_CFG = load_config().get('service', {})
 RUN_TIME = os.environ.get('SQ_RUN_TIME', SERVICE_CFG.get('SQ_RUN_TIME', '1445'))
-STRATEGY = os.environ.get('SQ_STRATEGY', SERVICE_CFG.get('SQ_STRATEGY', 'boll,macd'))
+STRATEGY = os.environ.get('SQ_STRATEGY', SERVICE_CFG.get('SQ_STRATEGY', 'boma'))
 WATCHLIST = os.environ.get('SQ_WATCHLIST', os.path.join(PROJECT_ROOT, 'input', 'big.txt'))
 POLL_SECONDS = 60  # 时间检查间隔（秒）
 
@@ -58,7 +58,8 @@ def main():
                 #proc = subprocess.run(cmd, cwd=PROJECT_ROOT)
 
                 cmd = [sys.executable, 'main.py', 'analyze',
-                       '-sf', WATCHLIST, '-g', STRATEGY, '--notify']
+                       '-sf', WATCHLIST, '-g', STRATEGY,
+                       '--notify', '--notify-all']
                 print(f'[{now.strftime("%Y-%m-%d %H:%M:%S")}] 已超过 {RUN_TIME}，运行: {" ".join(cmd)}', flush=True)
                 proc = subprocess.run(cmd, cwd=PROJECT_ROOT)
 

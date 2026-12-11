@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""--verbose 下的每日信号综合打分（10 个指标，-1/0/+1）。"""
+"""每日信号综合打分（11 个指标，-1/0/+1）。"""
 
 import numpy as np
 import pandas as pd
 
-from core.indicators import update_atr_trailing_stop, calc_rsi, calc_wr
+from core.indicators import update_atr_trailing_stop, calc_rsi, calc_wr, calc_clv
 
 
 def combine_signals(sig_map):
@@ -81,10 +81,10 @@ def _atr_position_score(df, signals):
 
 
 def compute_signal_score(df, signals=None):
-    """计算最新交易日的 10 指标综合打分。"""
-    parts = [0] * 10
+    """计算最新交易日的 11 指标综合打分。"""
+    parts = [0] * 11
     if df is None or len(df) == 0:
-        return {'total': 0, 'parts': parts, 'text': '+0 (0000000000)'}
+        return {'total': 0, 'parts': parts, 'text': '+0 (00000000000)'}
 
     close = pd.to_numeric(df.get('close'), errors='coerce')
     ma20 = pd.to_numeric(df.get('MA20'), errors='coerce')
@@ -250,6 +250,21 @@ def compute_signal_score(df, signals=None):
         elif c < s and m5 < m10:
             parts[9] = -1
 
+    # 11 CLV
+    try:
+        clv = (pd.to_numeric(df['CLV'], errors='coerce')
+               if 'CLV' in df.columns else calc_clv(df))
+        clv_last = _last(clv)
+        clv5_last = _last(clv.rolling(5).mean())
+        if (clv_last is not None and clv_last > 0.7) or \
+                (clv5_last is not None and clv5_last > 0.3):
+            parts[10] = 1
+        elif (clv_last is not None and clv_last < -0.7) or \
+                (clv5_last is not None and clv5_last < -0.3):
+            parts[10] = -1
+    except Exception:
+        pass
+
     total = int(sum(parts))
     chars = ''.join('+' if p > 0 else ('-' if p < 0 else '0') for p in parts)
     return {'total': total, 'parts': parts, 'text': f'{total:+d} ({chars})'}
@@ -298,7 +313,7 @@ def _atr_position_score_series(df, signals):
 
 
 def compute_signal_score_series(df, signals=None):
-    """逐日计算 10 指标综合打分，返回与 df 索引对齐的整数 Series。"""
+    """逐日计算 11 指标综合打分，返回与 df 索引对齐的整数 Series。"""
     if df is None or len(df) == 0:
         return pd.Series(dtype=int)
     index = df.index
@@ -449,6 +464,20 @@ def compute_signal_score_series(df, signals=None):
         sell = (close < sar) & (ma5 < ma10)
         p[buy] = 1
         p[sell & ~buy] = -1
+    parts.append(p)
+
+    # 11 CLV
+    p = zeros()
+    try:
+        clv = (pd.to_numeric(df['CLV'], errors='coerce')
+               if 'CLV' in df.columns else calc_clv(df))
+        clv5 = clv.rolling(5).mean()
+        buy = (clv > 0.7) | (clv5 > 0.3)
+        sell = (clv < -0.7) | (clv5 < -0.3)
+        p[buy] = 1
+        p[sell & ~buy] = -1
+    except Exception:
+        pass
     parts.append(p)
 
     total = sum(parts)

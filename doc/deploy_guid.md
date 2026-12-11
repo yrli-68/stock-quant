@@ -267,7 +267,7 @@ market_trend_index = "000852"   # 大盘趋势指数代码，默认中证1000
 
 [tool.stock-quant.service]
 SQ_RUN_TIME = "1445"
-SQ_STRATEGY = "boll,macd"
+SQ_STRATEGY = "boma"
 
 [tool.stock-quant.database]
 host = "localhost"
@@ -281,13 +281,7 @@ URL = "https://oapi.dingtalk.com/robot/send?access_token=请替换"
 key = "quant"
 
 [tool.stock-quant.thresholds]
-MAX_RSI_THRESHOLD = 85
-MIN_RSI_THRESHOLD = 65
 PE_THRESHOLD = 100
-BOLL_SQUEEZE_SCALE = 0.01
-BOLL_EXTRAWIDE_SCALE = 3
-EMA60_CHECK = 0
-ADX_CHECK = 0
 ```
 
 ### 5.1 配置安全
@@ -368,7 +362,7 @@ squant analyze \
   -s 515120 \
   -st 20250101 \
   -e 20251231 \
-  -g boll
+  -g boma
 ```
 
 检查输出：
@@ -420,7 +414,7 @@ venv/bin/python main.py analyze \
   -sf input/pool.txt \
   -st 20250101 \
   -e 20251231 \
-  -g boll,macd
+  -g boma
 ```
 
 ### 7.4 创建源码版包装脚本
@@ -671,7 +665,7 @@ cd /opt/stock-quant
   -s 515120 \
   -st 20250101 \
   -e 20251231 \
-  -g boll
+  -g boma
 ```
 
 再测试一次多股票/回测流程：
@@ -681,7 +675,7 @@ cd /opt/stock-quant
   -sf input/pool.txt \
   -st 20200101 \
   -e 20251231 \
-  -g boll,macd
+  -g boma
 ```
 
 确认：
@@ -760,7 +754,7 @@ dist/squant/squant
 
 - 读取 `squant.toml` 的 `[tool.stock-quant.service]`；
 - 默认 `SQ_RUN_TIME=1445`；
-- 默认 `SQ_STRATEGY=boll,macd`；
+- 默认 `SQ_STRATEGY=boma`；
 - 默认股票池为 `input/big.txt`（代码中的实际默认值）；
 - 到时间后执行：
 
@@ -773,7 +767,7 @@ python main.py analyze -sf <WATCHLIST> -g <STRATEGY> --notify
 
 ```bash
 export SQ_RUN_TIME=1450
-export SQ_STRATEGY=boll,macd
+export SQ_STRATEGY=boma
 export SQ_WATCHLIST=/opt/stock-quant/input/pool.txt
 ```
 
@@ -801,7 +795,7 @@ Type=simple
 WorkingDirectory=/opt/stock-quant
 Environment=PYTHONUNBUFFERED=1
 Environment=SQ_RUN_TIME=1445
-Environment=SQ_STRATEGY=boll,macd
+Environment=SQ_STRATEGY=boma
 Environment=SQ_WATCHLIST=/opt/stock-quant/input/pool.txt
 ExecStart=/opt/stock-quant/venv/bin/python /opt/stock-quant/deploy/service_runner.py
 Restart=on-failure
@@ -851,7 +845,7 @@ Group=stockquant
 WorkingDirectory=/opt/stock-quant
 Environment=PYTHONUNBUFFERED=1
 Environment=SQ_RUN_TIME=1445
-Environment=SQ_STRATEGY=boll,macd
+Environment=SQ_STRATEGY=boma
 Environment=SQ_WATCHLIST=/opt/stock-quant/input/pool.txt
 ExecStart=/opt/stock-quant/venv/bin/python /opt/stock-quant/deploy/service_runner.py
 Restart=on-failure
@@ -884,7 +878,7 @@ sudo journalctl -u stock-quant -f
 cd /opt/stock-quant || exit 1
 exec ./bin/squant analyze \
   -sf input/pool.txt \
-  -g boll,macd \
+  -g boma \
   --notify
 ```
 
@@ -907,7 +901,7 @@ After=network-online.target
 Type=oneshot
 User=stockquant
 WorkingDirectory=/opt/stock-quant
-ExecStart=/opt/stock-quant/bin/squant analyze -sf input/pool.txt -g boll,macd --notify
+ExecStart=/opt/stock-quant/bin/squant analyze -sf input/pool.txt -g boma --notify
 ```
 
 `/etc/systemd/system/stock-quant.timer`：
@@ -940,17 +934,17 @@ systemctl list-timers | grep stock-quant
 
 ```bash
 # 分析
-squant analyze -s 515120 -st 20250101 -e 20251231 -g boll,macd
+squant analyze -s 515120 -st 20250101 -e 20251231 -g boma
 
 # 回测
-squant backtest -sf input/pool.txt -st 20200101 -e 20251231 -g boll,macd
+squant backtest -sf input/pool.txt -st 20200101 -e 20251231 -g boma
 
 # 单持仓轮动回测
 squant backtest -sf input/pool.txt -st 20200101 -e 20251231 \
-  -g boll,macd
+  -g boma
 
 # 扫描
-squant scan --random -g boll,macd -t 10
+squant scan --random -g boma -t 10
 
 # 股票池
 poolmgr -l
@@ -1036,7 +1030,7 @@ squant --help
 poolmgr -l
 
 # 配置是否能读取
-squant analyze -s 515120 -st 20250101 -e 20251231 -g boll
+squant analyze -s 515120 -st 20250101 -e 20251231 -g boma
 
 # 数据库
 mysql -u smit -p -e "SELECT COUNT(*) FROM stock_quant.daily_kline;"
@@ -1223,7 +1217,7 @@ sudo chmod 755 /usr/local/bin/squant
 # 6. 验证
 squant --help
 poolmgr -l
-squant analyze -s 515120 -st 20250101 -e 20251231 -g boll
+squant analyze -s 515120 -st 20250101 -e 20251231 -g boma
 
 # 7. 数据维护（可选，首次部署建议）
 # 源码部署时执行：

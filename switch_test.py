@@ -3,19 +3,20 @@
 """BOMA 信号开关对比测试。
 
 用法:
-    python switch_test.py [--case 1|2|3] [--mode sequential|individual|both]
+    python switch_test.py [--case 1|2|3|4] [--mode sequential|individual|both]
                           [--sw MASK] [analyze 其他选项...]
 
 --case 1（默认）：对比 --switch 条件组，基准 000000
 --case 2：对比 --swbuy 买入信号开关，基准 00000000
 --case 3：对比 --swsell 卖出信号开关，基准 0000000
+--case 4：以 --swbuy 00000000 + --swsell 00000000 为基准，
+          分别遍历 B1..B6 与 S1..S7，输出一个汇总 HTML 测试结果
 
 脚本自动执行 analyze 获取基准与各开关场景信号，筛选信号质量为“好/差”的信号，
-生成 HTML/CSV 对比表。analyze 的对应开关、--verbose、--output-file 由脚本接管。
+生成 HTML 对比表。analyze 的对应开关、--verbose、--output-file 由脚本接管。
 """
 
 import argparse
-import csv
 import html
 import os
 import re
@@ -38,21 +39,21 @@ GROUP_LABELS = [
     ('全局卖出黑名单', '000001'),
 ]
 SWBUY_GROUPS = [
-    ('买入信号BOLL', '10000000'),
-    ('买入信号MACD1', '01000000'),
-    ('买入信号MACD2', '00100000'),
-    ('买入信号ADX', '00010000'),
-    ('买入信号TREND', '00001000'),
-    ('买入信号KDJ', '00000100'),
+    ('B1 买入信号BOLL', '10000000'),
+    ('B2 买入信号MACD1', '01000000'),
+    ('B3 买入信号MACD2', '00100000'),
+    ('B4 买入信号ADX', '00010000'),
+    ('B5 买入信号TREND', '00001000'),
+    ('B6 买入信号KDJ', '00000100'),
 ]
 SWSELL_GROUPS = [
-    ('卖出信号BOLL1', '1000000'),
-    ('卖出信号BOLL2', '0100000'),
-    ('卖出信号MACD1', '0010000'),
-    ('卖出信号MACD2', '0001000'),
-    ('卖出信号ATR', '0000100'),
-    ('卖出信号TREND', '0000010'),
-    ('卖出信号KDJ', '0000001'),
+    ('S1 卖出信号BOLL1', '1000000'),
+    ('S2 卖出信号BOLL2', '0100000'),
+    ('S3 卖出信号MACD1', '0010000'),
+    ('S4 卖出信号MACD2', '0001000'),
+    ('S5 卖出信号ATR', '0000100'),
+    ('S6 卖出信号TREND', '0000010'),
+    ('S7 卖出信号KDJ', '0000001'),
 ]
 CASE_CONFIG = {
     1: {'option': '--switch', 'groups': GROUP_LABELS, 'width': 6,
@@ -61,10 +62,12 @@ CASE_CONFIG = {
         'title': '买入信号开关'},
     3: {'option': '--swsell', 'groups': SWSELL_GROUPS, 'width': 7,
         'title': '卖出信号开关'},
+    4: {'option': '--swbuy + --swsell', 'groups': None, 'width': 8,
+        'title': '买入+卖出信号组合', 'ignored': ('--swbuy', '--swsell')},
 }
-SUMMARY_HEADERS = ['场景', '开关', '启用条件组', '基准好信号数', '当前好信号',
-                   '消失好信号', '基准坏信号数', '当前坏信号', '消失坏信号',
-                   '胜率']
+SUMMARY_HEADERS = ['场景', '开关', '启用条件组', '信号总数',
+                   '好信号数', '好信号占比', '坏信号数', '坏信号占比',
+                   '一般信号数', '一般信号占比']
 GOOD_SUMMARY_HEADERS = ['场景', '开关', '启用条件组', '基准好信号数',
                         '当前好信号数', '保留好信号', '消失好信号',
                         '新增好信号', '好信号保留率', '原因变化']
@@ -86,6 +89,26 @@ ANALYZE_LONG_OPTIONS = {
 
 def _strip_html(text):
     return html.unescape(re.sub(r'<[^>]+>', '', text)).strip()
+
+
+def _quality_from_pct(pct_text, side):
+    """switch_test 口径：买入涨为好；卖出跌为好；±1% 为边界。"""
+    try:
+        text = str(pct_text or '').strip().rstrip('%')
+        value = float(text)
+    except (TypeError, ValueError):
+        return 'N/A'
+    if side == '卖出':
+        if value <= -1.0:
+            return '好'
+        if value >= 1.0:
+            return '差'
+        return '中'
+    if value >= 1.0:
+        return '好'
+    if value <= -1.0:
+        return '差'
+    return '中'
 
 
 def _extract_quality_signals(report_path):
@@ -112,7 +135,10 @@ def _extract_quality_signals(report_path):
                 if len(cells) != 7 or cells[0] == '日期':
                     continue
                 date, symbol, close, side, pct, quality, reason = cells
-                if quality not in ('好', '差') or side not in ('买入', '卖出'):
+                if quality == 'N/A' or side not in ('买入', '卖出'):
+                    continue
+                quality = _quality_from_pct(pct, side)
+                if quality == 'N/A':
                     continue
                 records.append({
                     'strategy': strategy,
@@ -162,20 +188,26 @@ def _normalize_analyze_args(args):
     return result
 
 
-def _strip_analyze_args(args, ignored_option='--switch'):
+def _strip_analyze_args(args, ignored_options='--switch'):
     args = _normalize_analyze_args(args)
+    if isinstance(ignored_options, str):
+        ignored_options = (ignored_options,)
+    ignored_options = tuple(ignored_options)
     result = []
     skip_next = False
-    for arg in args:
+    for i, arg in enumerate(args):
         if skip_next:
             skip_next = False
             continue
-        if arg in (ignored_option, '-of', '--output-file'):
+        if arg in ignored_options or arg in ('-of', '--output-file'):
             skip_next = True
             continue
         if arg == '--verbose':
+            if i + 1 < len(args) and args[i + 1] in ('0', '1'):
+                skip_next = True
             continue
-        if (arg.startswith(ignored_option + '=')
+        if (arg.startswith('--verbose=')
+                or any(arg.startswith(opt + '=') for opt in ignored_options)
                 or arg.startswith('--output-file=') or arg.startswith('-of=')):
             continue
         result.append(arg)
@@ -191,20 +223,22 @@ def _strip_analyze_args(args, ignored_option='--switch'):
     return result
 
 
-def _run_analyze(base_args, mask, report_path, option='--switch'):
-    cmd = [sys.executable, str(MAIN), 'analyze', *base_args,
-           option, mask, '--verbose',
-           '--output-file', str(report_path)]
+def _run_analyze(base_args, run_masks, report_path):
+    cmd = [sys.executable, str(MAIN), 'analyze', *base_args]
+    for option, mask in run_masks:
+        cmd.extend([option, mask])
+    cmd.extend(['--verbose', '--output-file', str(report_path)])
+    label = ', '.join(f'{opt} {mask}' for opt, mask in run_masks)
     env = os.environ.copy()
     env['PYTHONIOENCODING'] = 'utf-8'
     proc = subprocess.run(cmd, cwd=str(BASE_DIR), env=env,
                           text=True, capture_output=True)
     if proc.returncode != 0:
         tail = (proc.stderr or proc.stdout or '').strip()[-3000:]
-        raise RuntimeError(f'analyze 执行失败（switch={mask}）:\n{tail}')
+        raise RuntimeError(f'analyze 执行失败（{label}）:\n{tail}')
     if not Path(report_path).exists():
         tail = (proc.stderr or proc.stdout or '').strip()[-3000:]
-        raise RuntimeError(f'未生成分析报告（switch={mask}）:\n{tail}')
+        raise RuntimeError(f'未生成分析报告（{label}）:\n{tail}')
     return _extract_quality_signals(report_path)
 
 
@@ -225,22 +259,71 @@ def _normalize_custom_switch(value, width):
     return ''.join(digits)
 
 
-def _build_scenarios(mode, custom_switch=None, groups=None, width=6):
+def _build_scenarios(mode, custom_switch=None, groups=None, width=6,
+                     option='--switch'):
     groups = groups or GROUP_LABELS
     baseline = '0' * width
-    scenarios = [('基准-全部关闭', baseline, '无')]
+
+    def _add(name, mask, group, run_masks=None):
+        return {'name': name, 'mask': mask, 'group': group,
+                'run_masks': run_masks or [(option, mask)]}
+
+    scenarios = [_add('基准-全部关闭', baseline, '无')]
     if custom_switch:
-        scenarios.append(('指定开关', custom_switch, '自定义'))
+        scenarios.append(_add('指定开关', custom_switch, '自定义'))
     if mode in ('sequential', 'both'):
         digits = list(baseline)
         for i, (label, _) in enumerate(groups):
             digits[i] = '1'
-            scenarios.append((f'累计开启-{label}', ''.join(digits), label))
+            scenarios.append(_add(f'累计开启-{label}', ''.join(digits), label))
     if mode in ('individual', 'both'):
         for i, (label, _) in enumerate(groups):
             digits = list(baseline)
             digits[i] = '1'
-            scenarios.append((f'单独开启-{label}', ''.join(digits), label))
+            scenarios.append(_add(f'单独开启-{label}', ''.join(digits), label))
+    return scenarios
+
+
+def _build_case4_scenarios(mode, custom_switch=None):
+    """case 4：基准买卖全关，再分别遍历 B1..B6 与 S1..S7。"""
+    buy_base = '0' * 8
+    sell_base = '0' * 8
+
+    def _add(name, group, buy_mask, sell_mask):
+        return {
+            'name': name,
+            'mask': f'B={buy_mask} S={sell_mask}',
+            'group': group,
+            'run_masks': [('--swbuy', buy_mask), ('--swsell', sell_mask)],
+        }
+
+    scenarios = [_add('基准-买卖全关', '无', buy_base, sell_base)]
+    if custom_switch:
+        scenarios.append(_add('指定买入开关', '自定义',
+                              custom_switch, sell_base))
+
+    if mode in ('sequential', 'both'):
+        buy_digits = list(buy_base)
+        for i, (label, _) in enumerate(SWBUY_GROUPS):
+            buy_digits[i] = '1'
+            scenarios.append(_add(f'累计开启-{label}', label,
+                                  ''.join(buy_digits), sell_base))
+        sell_digits = list(sell_base)
+        for i, (label, _) in enumerate(SWSELL_GROUPS):
+            sell_digits[i] = '1'
+            scenarios.append(_add(f'累计开启-{label}', label,
+                                  buy_base, ''.join(sell_digits)))
+    if mode in ('individual', 'both'):
+        for i, (label, _) in enumerate(SWBUY_GROUPS):
+            buy_digits = list(buy_base)
+            buy_digits[i] = '1'
+            scenarios.append(_add(f'单独开启-{label}', label,
+                                  ''.join(buy_digits), sell_base))
+        for i, (label, _) in enumerate(SWSELL_GROUPS):
+            sell_digits = list(sell_base)
+            sell_digits[i] = '1'
+            scenarios.append(_add(f'单独开启-{label}', label,
+                                  buy_base, ''.join(sell_digits)))
     return scenarios
 
 
@@ -248,8 +331,10 @@ def _quality_maps(records):
     good = {}
     bad = {}
     for record in records:
-        target = good if record['quality'] == '好' else bad
-        target[_signal_key(record)] = record
+        if record['quality'] == '好':
+            good[_signal_key(record)] = record
+        elif record['quality'] == '差':
+            bad[_signal_key(record)] = record
     return good, bad
 
 
@@ -260,7 +345,10 @@ def _build_comparison(baseline, scenario_defs, results):
     bad_summary = []
     good_diff = []
     bad_diff = []
-    for name, mask, group in scenario_defs:
+    for scenario in scenario_defs:
+        name = scenario['name']
+        mask = scenario['mask']
+        group = scenario['group']
         current_good, current_bad = _quality_maps(results.get(name) or [])
         base_good_keys = set(baseline_good)
         base_bad_keys = set(baseline_bad)
@@ -285,13 +373,20 @@ def _build_comparison(baseline, scenario_defs, results):
         bad_elimination = (f'{len(eliminated_bad) / len(base_bad_keys) * 100:.1f}%'
                            if base_bad_keys else 'N/A')
 
-        total_current = len(cur_good_keys) + len(cur_bad_keys)
-        win_rate = (f'{len(cur_good_keys) / total_current * 100:.1f}%'
-                    if total_current else 'N/A')
+        records = results.get(name) or []
+        count_good = sum(1 for r in records if r['quality'] == '好')
+        count_bad = sum(1 for r in records if r['quality'] == '差')
+        count_mid = sum(1 for r in records if r['quality'] == '中')
+        total_signal = count_good + count_bad + count_mid
+
+        def _ratio(count):
+            return f'{count / total_signal * 100:.1f}%' if total_signal else 'N/A'
+
         summary.append([
-            name, mask, group, len(base_good_keys), len(cur_good_keys),
-            len(lost_good), len(base_bad_keys), len(cur_bad_keys),
-            len(eliminated_bad), win_rate,
+            name, mask, group, total_signal,
+            count_good, _ratio(count_good),
+            count_bad, _ratio(count_bad),
+            count_mid, _ratio(count_mid),
         ])
         good_summary.append([
             name, mask, group, len(base_good_keys), len(cur_good_keys),
@@ -345,13 +440,6 @@ def _table_html(headers, rows):
     return f'<table><tr>{head}</tr>{body}</table>'
 
 
-def _write_csv(path, headers, rows):
-    with open(path, 'w', encoding='utf-8-sig', newline='') as f:
-        writer = csv.writer(f)
-        writer.writerow(headers)
-        writer.writerows(rows)
-
-
 def _write_report(path, summary, good_summary, bad_summary, good_diff, bad_diff,
                   baseline, analyze_args, mode, case_info=''):
     stamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
@@ -386,15 +474,15 @@ tr:nth-child(even) {{ background: #f2f2f2; }}
     <div><strong>对比模式:</strong> {html.escape(mode)}</div>
     <div><strong>对比类型:</strong> {html.escape(case_info)}</div>
     <div><strong>analyze 参数:</strong> {html.escape(' '.join(analyze_args) or '默认')}</div>
-    <div><strong>筛选口径:</strong> 仅保留信号质量为“好/差”的买入、卖出信号</div>
+    <div><strong>筛选口径:</strong> 买入信号：5日涨幅≥1%为好，≤-1%为差；卖出信号反向：5日涨幅≤-1%为好，≥1%为差；其余为一般。汇总统计包含好/差/一般信号，好信号与坏信号明细仅比较好/差信号</div>
 </div>
-<h2>好/坏信号汇总统计</h2>
-<p>胜率 = 当前好信号 / (当前好信号 + 当前坏信号) × 100%。</p>
+<h2>信号汇总统计</h2>
+<p>信号总数 = 好信号数 + 坏信号数 + 一般信号数；各占比 = 对应数量 / 信号总数 × 100%。</p>
 {_table_html(SUMMARY_HEADERS, summary)}
 <h2>好信号分析</h2>
 <p>好信号保留率 = 当前仍保留的基准好信号数 / 基准好信号数。</p>
 {_table_html(GOOD_SUMMARY_HEADERS, good_summary)}
-<h3>基准好信号列表（--switch 000000）</h3>
+<h3>基准好信号列表</h3>
 <p>共 {len(baseline_good)} 条。</p>
 {_table_html(BASELINE_HEADERS, _signal_rows(baseline_good))}
 <h3>好信号差异明细</h3>
@@ -402,7 +490,7 @@ tr:nth-child(even) {{ background: #f2f2f2; }}
 <h2>坏信号分析</h2>
 <p>坏信号淘汰率 = 当前已淘汰的基准坏信号数 / 基准坏信号数。</p>
 {_table_html(BAD_SUMMARY_HEADERS, bad_summary)}
-<h3>基准坏信号列表（--switch 000000）</h3>
+<h3>基准坏信号列表</h3>
 <p>共 {len(baseline_bad)} 条。</p>
 {_table_html(BASELINE_HEADERS, _signal_rows(baseline_bad))}
 <h3>坏信号差异明细</h3>
@@ -424,6 +512,105 @@ def _print_summary(title, headers, rows):
         print('\t'.join(str(c).ljust(widths[i]) for i, c in enumerate(row)))
 
 
+def _arg_value(args, names):
+    for i, arg in enumerate(args):
+        for name in names:
+            if arg == name and i + 1 < len(args):
+                return args[i + 1]
+            if arg.startswith(name + '='):
+                return arg.split('=', 1)[1]
+    return None
+
+
+def _safe_filename(value, default='pool'):
+    text = str(value or '').strip()
+    if not text:
+        text = default
+    text = Path(text).stem
+    while text.lower().endswith('.txt'):
+        text = text[:-4]
+    text = re.sub(r'[^\w.-]+', '_', text)
+    return text or default
+
+
+def _last_arg_value(args, names):
+    value = None
+    for i, arg in enumerate(args):
+        for name in names:
+            if arg == name and i + 1 < len(args):
+                value = args[i + 1]
+            elif arg.startswith(name + '='):
+                value = arg.split('=', 1)[1]
+    return value
+
+
+def _command_mask_tag(args):
+    parts = []
+    buy = _last_arg_value(args, ('--swbuy',))
+    sell = _last_arg_value(args, ('--swsell',))
+    if buy is not None:
+        digits = re.sub(r'[^0-9]+', '', str(buy))
+        if digits:
+            parts.append(f'b{digits}')
+    if sell is not None:
+        digits = re.sub(r'[^0-9]+', '', str(sell))
+        if digits:
+            parts.append(f's{digits}')
+    return '_'.join(parts)
+
+
+def _union_mask(scenarios, option):
+    width = 0
+    for scenario in scenarios:
+        for opt, mask in scenario.get('run_masks') or []:
+            if opt == option:
+                width = max(width, len(mask))
+    if width == 0:
+        return ''
+    digits = ['0'] * width
+    for scenario in scenarios:
+        for opt, mask in scenario.get('run_masks') or []:
+            if opt != option:
+                continue
+            for i, ch in enumerate(mask):
+                if ch == '1':
+                    digits[i] = '1'
+    return ''.join(digits)
+
+
+def _end_tag(analyze_args):
+    end_value = _arg_value(analyze_args, ('-e', '--end'))
+    if end_value:
+        for fmt in ('%Y%m%d', '%Y-%m-%d'):
+            try:
+                return datetime.strptime(str(end_value).strip(), fmt).strftime('%y%m%d')
+            except ValueError:
+                continue
+    return datetime.now().strftime('%y%m%d')
+
+
+def _build_report_stem(args, scenarios, analyze_args):
+    pool_arg = _arg_value(analyze_args, ('-sf', '--symbol-file'))
+    if not pool_arg:
+        symbols = _arg_value(analyze_args, ('-s', '--symbol'))
+        pool_arg = symbols or 'pool'
+    file_tag = _safe_filename(pool_arg)
+    end_tag = _end_tag(analyze_args)
+    mask_tag = _command_mask_tag(analyze_args)
+    if not mask_tag:
+        if args.case == 2:
+            mask_tag = f'b{_union_mask(scenarios, "--swbuy") or "0"}'
+        elif args.case == 3:
+            mask_tag = f's{_union_mask(scenarios, "--swsell") or "0"}'
+        elif args.case == 4:
+            buy_tag = _union_mask(scenarios, '--swbuy') or '0'
+            sell_tag = _union_mask(scenarios, '--swsell') or '0'
+            mask_tag = f'b{buy_tag}_s{sell_tag}'
+        else:
+            mask_tag = f'sw{_union_mask(scenarios, "--switch") or "0"}'
+    return f'switch_{file_tag}_case{args.case}_{mask_tag}_{end_tag}'
+
+
 def main():
     parser = argparse.ArgumentParser(
         add_help=False,
@@ -435,41 +622,43 @@ def main():
                 '  python switch_test.py --mode both -s 300725\n'
                 '  python switch_test.py --case 2 -s 300725\n'
                 '  python switch_test.py --case 3 -s 300725\n'
+                '  python switch_test.py --case 4 -s 300725\n'
                 '  python switch_test.py --case 1 --sw 111101 -s 300725'))
     parser.add_argument('--help', action='help', help='显示本脚本帮助')
     parser.add_argument(
         '--mode', choices=['sequential', 'individual', 'both'],
-        default='sequential',
-        help='sequential=从000000逐位累计开启（默认）；individual=每次只开启一个条件组；both=两者都跑')
+        default='individual',
+        help='individual=每次只开启一个条件组（默认）；sequential=逐位累计开启；both=两者都跑')
     parser.add_argument(
-        '--case', type=int, choices=(1, 2, 3), default=1,
+        '--case', type=int, choices=(1, 2, 3, 4), default=1,
         help='1=对比--switch条件组（默认）；2=对比--swbuy；3=对比--swsell；'
+             '4=以买卖全关为基准，遍历--swbuy与--swsell；'
              '当前 case 对应的输入选项会被忽略并由脚本自动生成')
     parser.add_argument(
         '--out', default='report', help='对比报告输出目录（默认 report）')
     parser.add_argument(
         '--sw', dest='custom_switch', default=None, metavar='MASK',
-        help='额外加入对比的开关；位数随--case变化（6/8/7位）')
+        help='额外加入对比的开关；位数随--case变化（6/8/7/8位，case4为买入开关）')
     args, analyze_args = parser.parse_known_args()
+    raw_analyze_args = list(analyze_args)
     case_cfg = CASE_CONFIG[args.case]
-    analyze_args = _strip_analyze_args(analyze_args, case_cfg['option'])
+    ignored_options = case_cfg.get('ignored', (case_cfg['option'],))
+    analyze_args = _strip_analyze_args(analyze_args, ignored_options)
     custom_switch = _normalize_custom_switch(
         args.custom_switch, case_cfg['width'])
 
-    scenarios = _build_scenarios(
-        args.mode, custom_switch, case_cfg['groups'], case_cfg['width'])
+    if args.case == 4:
+        scenarios = _build_case4_scenarios(args.mode, custom_switch)
+    else:
+        scenarios = _build_scenarios(
+            args.mode, custom_switch, case_cfg['groups'],
+            case_cfg['width'], case_cfg['option'])
     out_dir = Path(args.out)
     if not out_dir.is_absolute():
         out_dir = BASE_DIR / out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-    stem = f'switch_test_{stamp}'
+    stem = _build_report_stem(args, scenarios, raw_analyze_args)
     report_path = out_dir / f'{stem}.html'
-    summary_path = out_dir / f'{stem}_summary.csv'
-    good_summary_path = out_dir / f'{stem}_good_summary.csv'
-    bad_summary_path = out_dir / f'{stem}_bad_summary.csv'
-    good_diff_path = out_dir / f'{stem}_good_diff.csv'
-    bad_diff_path = out_dir / f'{stem}_bad_diff.csv'
 
     print(f'对比类型: case {args.case}（{case_cfg["option"]}，'
           f'{case_cfg["title"]}）')
@@ -479,41 +668,34 @@ def main():
     results = {}
     temp_dir = tempfile.mkdtemp(prefix='switch_test_')
     try:
-        for i, (name, mask, _) in enumerate(scenarios, 1):
-            print(f'[{i}/{len(scenarios)}] {name}  '
-                  f'{case_cfg["option"]} {mask} ...', flush=True)
-            report_file = Path(temp_dir) / f'{i:02d}_{mask}.html'
+        for i, scenario in enumerate(scenarios, 1):
+            name = scenario['name']
+            mask = scenario['mask']
+            print(f'[{i}/{len(scenarios)}] {name}  {mask} ...',
+                  flush=True)
+            safe_mask = re.sub(r'[^\w.-]+', '_', mask)
+            report_file = Path(temp_dir) / f'{i:02d}_{safe_mask}.html'
             results[name] = _run_analyze(
-                analyze_args, mask, report_file, case_cfg['option'])
+                analyze_args, scenario['run_masks'], report_file)
             print(f'    好/差信号 {len(results[name])} 条', flush=True)
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
 
-    baseline = results[scenarios[0][0]]
+    baseline = results[scenarios[0]['name']]
     summary, good_summary, bad_summary, good_diff, bad_diff = _build_comparison(
         baseline, scenarios, results)
-    _write_csv(summary_path, SUMMARY_HEADERS, summary)
-    _write_csv(good_summary_path, GOOD_SUMMARY_HEADERS, good_summary)
-    _write_csv(bad_summary_path, BAD_SUMMARY_HEADERS, bad_summary)
-    _write_csv(good_diff_path, DIFF_HEADERS, good_diff)
-    _write_csv(bad_diff_path, DIFF_HEADERS, bad_diff)
     case_info = f'case {args.case} / {case_cfg["option"]} / {case_cfg["title"]}'
     _write_report(report_path, summary, good_summary, bad_summary, good_diff,
                   bad_diff, baseline, analyze_args, args.mode, case_info)
 
     print()
-    _print_summary('好/坏信号汇总统计', SUMMARY_HEADERS, summary)
+    _print_summary('信号汇总统计', SUMMARY_HEADERS, summary)
     print()
     _print_summary('好信号分析', GOOD_SUMMARY_HEADERS, good_summary)
     print()
     _print_summary('坏信号分析', BAD_SUMMARY_HEADERS, bad_summary)
     print()
-    print(f'对比报告   : {report_path}')
-    print(f'汇总统计   : {summary_path}')
-    print(f'好信号汇总 : {good_summary_path}')
-    print(f'坏信号汇总 : {bad_summary_path}')
-    print(f'好信号差异 : {good_diff_path}')
-    print(f'坏信号差异 : {bad_diff_path}')
+    print(f'对比报告: {report_path}')
 
 
 if __name__ == '__main__':

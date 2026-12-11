@@ -21,11 +21,7 @@ stock-quant/
 │   ├── backtest.py        # 回测引擎（佣金/滑点/绩效指标）
 │   └── risk.py            # 风险度量（VaR/CVaR/回撤/夏普等）
 ├── strategies/            # 策略实现层（继承 Strategy 基类）
-│   ├── ma_cross.py        # 双均线交叉
-│   ├── macd_strategy.py   # MACD
-│   ├── bollinger_strategy.py # 布林带
-│   ├── boma_strategy.py   # BOMA（BOLL+MACD+DMI）
-│   ├── kdj_strategy.py    # KDJ
+│   ├── boma_strategy.py   # BOMA（BOLL+MACD+DMI+KDJ）
 │   ├── sar_strategy.py    # SAR
 │   ├── quality_value_factor.py # 质价融合
 │   └── hold_strategy.py   # 买入持有（基准）
