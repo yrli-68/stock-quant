@@ -12,6 +12,10 @@
 --case 4：以 --swbuy 00000000 + --swsell 00000000 为基准，
           分别遍历 B1..B6 与 S1..S7，输出一个汇总 HTML 测试结果
 
+--mask MASK：仅扫描 MASK 中为 1 的场景开关；比较基准始终保留。
+  case 1/2/3：分别对应 --switch / --swbuy / --swsell 的位；
+  case 4：第 1-8 位为 --swbuy，第 9-16 位为 --swsell。
+
 脚本自动执行 analyze 获取基准与各开关场景信号，筛选信号质量为“好/差”的信号，
 生成 HTML 对比表。analyze 的对应开关、--verbose、--output-file 由脚本接管。
 """
@@ -76,7 +80,7 @@ BAD_SUMMARY_HEADERS = ['场景', '开关', '启用条件组', '基准坏信号�
                        '新增坏信号', '坏信号淘汰率', '原因变化']
 DIFF_HEADERS = ['场景', '开关', '差异', '策略', '日期', '股票代码',
                 '收盘价', '信号', '5日涨幅', '信号质量', '基准原因', '当前原因']
-BASELINE_HEADERS = ['策略', '日期', '股票代码', '收盘价', '信号',
+BASELINE_HEADERS = ['日期', '股票代码', '收盘价', '信号',
                     '5日涨幅', '信号原因']
 ANALYZE_LONG_OPTIONS = {
     '--limit', '--maxdrawdown', '--message', '--switch', '--swbuy',
@@ -259,8 +263,17 @@ def _normalize_custom_switch(value, width):
     return ''.join(digits)
 
 
+def _normalize_mask_filter(value, width, case):
+    if value is None:
+        return None
+    text = str(value).strip()
+    if len(text) != width or any(ch not in ('0', '1') for ch in text):
+        raise SystemExit(f'--mask 需要{width}位0/1（case {case}）')
+    return text
+
+
 def _build_scenarios(mode, custom_switch=None, groups=None, width=6,
-                     option='--switch'):
+                     option='--switch', mask_filter=None):
     groups = groups or GROUP_LABELS
     baseline = '0' * width
 
@@ -268,26 +281,37 @@ def _build_scenarios(mode, custom_switch=None, groups=None, width=6,
         return {'name': name, 'mask': mask, 'group': group,
                 'run_masks': run_masks or [(option, mask)]}
 
+    def _selected(index):
+        return mask_filter is None or mask_filter[index] == '1'
+
     scenarios = [_add('基准-全部关闭', baseline, '无')]
     if custom_switch:
         scenarios.append(_add('指定开关', custom_switch, '自定义'))
     if mode in ('sequential', 'both'):
         digits = list(baseline)
         for i, (label, _) in enumerate(groups):
+            if not _selected(i):
+                continue
             digits[i] = '1'
             scenarios.append(_add(f'累计开启-{label}', ''.join(digits), label))
     if mode in ('individual', 'both'):
         for i, (label, _) in enumerate(groups):
+            if not _selected(i):
+                continue
             digits = list(baseline)
             digits[i] = '1'
             scenarios.append(_add(f'单独开启-{label}', ''.join(digits), label))
     return scenarios
 
 
-def _build_case4_scenarios(mode, custom_switch=None):
+def _build_case4_scenarios(mode, custom_switch=None, mask_filter=None):
     """case 4：基准买卖全关，再分别遍历 B1..B6 与 S1..S7。"""
     buy_base = '0' * 8
     sell_base = '0' * 8
+    buy_selected = ([True] * len(SWBUY_GROUPS) if mask_filter is None
+                    else [ch == '1' for ch in mask_filter[:8]])
+    sell_selected = ([True] * len(SWSELL_GROUPS) if mask_filter is None
+                     else [ch == '1' for ch in mask_filter[8:16]])
 
     def _add(name, group, buy_mask, sell_mask):
         return {
@@ -305,21 +329,29 @@ def _build_case4_scenarios(mode, custom_switch=None):
     if mode in ('sequential', 'both'):
         buy_digits = list(buy_base)
         for i, (label, _) in enumerate(SWBUY_GROUPS):
+            if not buy_selected[i]:
+                continue
             buy_digits[i] = '1'
             scenarios.append(_add(f'累计开启-{label}', label,
                                   ''.join(buy_digits), sell_base))
         sell_digits = list(sell_base)
         for i, (label, _) in enumerate(SWSELL_GROUPS):
+            if not sell_selected[i]:
+                continue
             sell_digits[i] = '1'
             scenarios.append(_add(f'累计开启-{label}', label,
                                   buy_base, ''.join(sell_digits)))
     if mode in ('individual', 'both'):
         for i, (label, _) in enumerate(SWBUY_GROUPS):
+            if not buy_selected[i]:
+                continue
             buy_digits = list(buy_base)
             buy_digits[i] = '1'
             scenarios.append(_add(f'单独开启-{label}', label,
                                   ''.join(buy_digits), sell_base))
         for i, (label, _) in enumerate(SWSELL_GROUPS):
+            if not sell_selected[i]:
+                continue
             sell_digits = list(sell_base)
             sell_digits[i] = '1'
             scenarios.append(_add(f'单独开启-{label}', label,
@@ -441,14 +473,31 @@ def _table_html(headers, rows):
 
 
 def _write_report(path, summary, good_summary, bad_summary, good_diff, bad_diff,
-                  baseline, analyze_args, mode, case_info=''):
+                  baseline, analyze_args, mode, case_info='',
+                  scenarios=None, results=None):
     stamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
     baseline_good = [r for r in baseline if r['quality'] == '好']
     baseline_bad = [r for r in baseline if r['quality'] == '差']
 
+    scenario_keys = []
+    for scenario in (scenarios or [])[1:]:
+        name = scenario['name']
+        scenario_keys.append((
+            name,
+            {_signal_key(r) for r in (results or {}).get(name) or []},
+        ))
+    baseline_headers = BASELINE_HEADERS + [name for name, _ in scenario_keys]
+
     def _signal_rows(records):
-        return [[r['strategy'], r['date'], r['symbol'], r['close'],
-                 r['side'], r['pct'], r['reason']] for r in records]
+        rows = []
+        for r in records:
+            key = _signal_key(r)
+            row = [r['date'], r['symbol'], r['close'], r['side'],
+                   r['pct'], r['reason']]
+            row.extend('*' if key in keys else ''
+                       for _, keys in scenario_keys)
+            rows.append(row)
+        return rows
 
     doc = f'''<!DOCTYPE html>
 <html lang="zh-CN">
@@ -483,18 +532,14 @@ tr:nth-child(even) {{ background: #f2f2f2; }}
 <p>好信号保留率 = 当前仍保留的基准好信号数 / 基准好信号数。</p>
 {_table_html(GOOD_SUMMARY_HEADERS, good_summary)}
 <h3>基准好信号列表</h3>
-<p>共 {len(baseline_good)} 条。</p>
-{_table_html(BASELINE_HEADERS, _signal_rows(baseline_good))}
-<h3>好信号差异明细</h3>
-{_table_html(DIFF_HEADERS, good_diff)}
+<p>共 {len(baseline_good)} 条；场景列标注 * 表示该信号在对应场景结果中仍存在。</p>
+{_table_html(baseline_headers, _signal_rows(baseline_good))}
 <h2>坏信号分析</h2>
 <p>坏信号淘汰率 = 当前已淘汰的基准坏信号数 / 基准坏信号数。</p>
 {_table_html(BAD_SUMMARY_HEADERS, bad_summary)}
 <h3>基准坏信号列表</h3>
-<p>共 {len(baseline_bad)} 条。</p>
-{_table_html(BASELINE_HEADERS, _signal_rows(baseline_bad))}
-<h3>坏信号差异明细</h3>
-{_table_html(DIFF_HEADERS, bad_diff)}
+<p>共 {len(baseline_bad)} 条；场景列标注 * 表示该信号在对应场景结果中仍存在。</p>
+{_table_html(baseline_headers, _signal_rows(baseline_bad))}
 </body>
 </html>'''
     Path(path).write_text(doc, encoding='utf-8')
@@ -623,6 +668,8 @@ def main():
                 '  python switch_test.py --case 2 -s 300725\n'
                 '  python switch_test.py --case 3 -s 300725\n'
                 '  python switch_test.py --case 4 -s 300725\n'
+                '  python switch_test.py --case 1 --mask 101000 --mode individual -s 300725\n'
+                '  python switch_test.py --case 4 --mask 1000000010000000 -s 300725\n'
                 '  python switch_test.py --case 1 --sw 111101 -s 300725'))
     parser.add_argument('--help', action='help', help='显示本脚本帮助')
     parser.add_argument(
@@ -639,20 +686,38 @@ def main():
     parser.add_argument(
         '--sw', dest='custom_switch', default=None, metavar='MASK',
         help='额外加入对比的开关；位数随--case变化（6/8/7/8位，case4为买入开关）')
-    args, analyze_args = parser.parse_known_args()
+    parser.add_argument(
+        '--mask', default=None, metavar='MASK',
+        help='仅扫描MASK中为1的场景开关，比较基准始终保留；'
+             'case1/2/3位数分别为6/8/7，case4为16位（1-8位--swbuy，9-16位--swsell）')
+    aliases = {'-case': '--case', '-mask': '--mask', '-mode': '--mode',
+               '-out': '--out', '-sw': '--sw'}
+    raw_argv = []
+    for arg in sys.argv[1:]:
+        replaced = aliases.get(arg)
+        if replaced is None:
+            for short, long in aliases.items():
+                if arg.startswith(short + '='):
+                    replaced = long + arg[len(short):]
+                    break
+        raw_argv.append(replaced if replaced is not None else arg)
+    args, analyze_args = parser.parse_known_args(raw_argv)
     raw_analyze_args = list(analyze_args)
     case_cfg = CASE_CONFIG[args.case]
     ignored_options = case_cfg.get('ignored', (case_cfg['option'],))
     analyze_args = _strip_analyze_args(analyze_args, ignored_options)
     custom_switch = _normalize_custom_switch(
         args.custom_switch, case_cfg['width'])
+    mask_width = 16 if args.case == 4 else case_cfg['width']
+    mask_filter = _normalize_mask_filter(args.mask, mask_width, args.case)
 
     if args.case == 4:
-        scenarios = _build_case4_scenarios(args.mode, custom_switch)
+        scenarios = _build_case4_scenarios(
+            args.mode, custom_switch, mask_filter)
     else:
         scenarios = _build_scenarios(
             args.mode, custom_switch, case_cfg['groups'],
-            case_cfg['width'], case_cfg['option'])
+            case_cfg['width'], case_cfg['option'], mask_filter)
     out_dir = Path(args.out)
     if not out_dir.is_absolute():
         out_dir = BASE_DIR / out_dir
@@ -663,6 +728,8 @@ def main():
     print(f'对比类型: case {args.case}（{case_cfg["option"]}，'
           f'{case_cfg["title"]}）')
     print(f'analyze 参数: {" ".join(analyze_args) or "默认"}')
+    if mask_filter:
+        print(f'场景筛选 mask: {mask_filter}')
     print(f'对比场景: {len(scenarios)} 个，模式={args.mode}')
 
     results = {}
@@ -685,8 +752,11 @@ def main():
     summary, good_summary, bad_summary, good_diff, bad_diff = _build_comparison(
         baseline, scenarios, results)
     case_info = f'case {args.case} / {case_cfg["option"]} / {case_cfg["title"]}'
+    if mask_filter:
+        case_info += f' / mask {mask_filter}'
     _write_report(report_path, summary, good_summary, bad_summary, good_diff,
-                  bad_diff, baseline, analyze_args, args.mode, case_info)
+                  bad_diff, baseline, analyze_args, args.mode, case_info,
+                  scenarios=scenarios, results=results)
 
     print()
     _print_summary('信号汇总统计', SUMMARY_HEADERS, summary)

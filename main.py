@@ -54,7 +54,8 @@ from strategies.boma_strategy import (BOMAStrategy, SIGNAL_MACD_SELL,
                                       set_condition_switches, set_signal_masks,
                                       _buy_conditions, _sell_conditions,
                                       _bollinger_values, _macd_values,
-                                      _rsi14_values, _kdj_values, _clv_values,
+                                      _rsi14_values, _kdj_values, _kdj_j_values,
+                                      _clv_values,
                                       _apply_condition_groups,
                                       boma_signal_reason)
 from strategies.quality_value_factor import QualityValueFactorStrategy
@@ -1288,54 +1289,74 @@ def _build_date_tag(start_date, end_date):
     return tag
 
 
-def _backtest_mask_part(swbuy_mask=None, swsell_mask=None):
-    """回测文件名中的 BOMA 开关信息：b<swbuy>_s<swsell>。"""
-    parts = []
-    for prefix, value in (('b', swbuy_mask), ('s', swsell_mask)):
-        if value is None:
-            continue
-        digits = ''.join(ch for ch in str(value) if ch.isdigit())
-        if digits:
-            parts.append(f'{prefix}{digits}')
-    return '_'.join(parts)
+def _backtest_option_digits(value):
+    """回测文件名中的掩码/选项数字串：只保留数字字符。"""
+    if value is None:
+        return ''
+    return ''.join(ch for ch in str(value) if ch.isdigit())
 
 
-def _backtest_report_filename(symbol, strat_names, start_date, end_date,
-                              swbuy_mask=None, swsell_mask=None,
-                              total_return=None, num_positions=None):
-    """回测报告文件名：<symbol>_<start>_<end>_<开关>_<收益率>_<nN>_<mmddHHMM>.html
-
-    - symbol: 股票代码或股票池文件名
-    - start/end: 回测区间，文件名使用 YYMMDD
-    - swbuy/swsell_mask: 命令行 --swbuy / --swsell 开关值
-    - total_return: 总收益率小数，文件名取百分数整数部分，如 0.56 -> 56
-    - num_positions: 最大同时持股数 N，文件名增加 nN
-    - mmddHHMM: 当前时间（月、日、时、分）
-    """
-    start_part = str(start_date).replace('-', '') if start_date else ''
-    start_part = start_part[-6:]
-    end_part = str(end_date).replace('-', '') if end_date else ''
-    end_part = end_part[-6:]
-    mask_part = _backtest_mask_part(swbuy_mask, swsell_mask)
-    return_part = ''
+def _backtest_option_number(value):
+    """回测文件名中的数值：3.0 -> 3，2.5 -> 2.5。"""
     try:
-        if total_return is not None and pd.notna(total_return):
-            return_part = str(int(float(total_return) * 100))
-    except Exception:
-        return_part = ''
-    time_part = datetime.now().strftime('%m%d%H%M')
-    parts = [str(symbol)]
+        return f'{float(value):g}'
+    except (TypeError, ValueError):
+        return str(value).strip()
+
+
+def _backtest_report_filename(pool_part, start_date, end_date,
+                              maxdrawdown=None, limit=None,
+                              switch_mask=None, swbuy_mask=None,
+                              swsell_mask=None, total_return=None,
+                              num_positions=None, created_at=None):
+    """回测报告文件名：
+    back_<股票池>_<开始yymmdd>_<结束yymmdd>_<选项信息>_<收益率>_<创建时间>.html
+
+    - 股票池：-sf 文件名（不含扩展名），或 -s 股票代码用 `_` 连接
+    - mdN：--maxdrawdown 选项值
+    - lMASK：--limit 选项值
+    - swMASK：--switch 六位掩码
+    - bMASK / sMASK：--swbuy / --swsell 掩码，未指定时省略
+    - nN：--num-positions 值
+    - pN：总收益率百分数整数部分（忽略小数），如 0.56 -> p56
+    - mmddHHMM：文件创建时间
+    """
+    def _date_part(value):
+        text = str(value).replace('-', '') if value else ''
+        return text[-6:]
+
+    now = created_at or datetime.now()
+    parts = ['back', str(pool_part or 'portfolio').strip('_')]
+    start_part = _date_part(start_date)
+    end_part = _date_part(end_date)
     if start_part:
         parts.append(start_part)
     if end_part:
         parts.append(end_part)
-    if mask_part:
-        parts.append(mask_part)
-    if return_part:
-        parts.append(return_part)
+    if maxdrawdown is not None:
+        parts.append(f'md{_backtest_option_number(maxdrawdown)}')
+    limit_digits = _backtest_option_digits(limit)
+    if limit_digits:
+        parts.append(f'l{limit_digits}')
+    switch_digits = _backtest_option_digits(switch_mask)
+    if switch_digits:
+        parts.append(f'sw{switch_digits}')
+    swbuy_digits = _backtest_option_digits(swbuy_mask)
+    if swbuy_digits:
+        parts.append(f'b{swbuy_digits}')
+    swsell_digits = _backtest_option_digits(swsell_mask)
+    if swsell_digits:
+        parts.append(f's{swsell_digits}')
     if num_positions is not None:
         parts.append(f'n{int(num_positions)}')
-    parts.append(time_part)
+    profit_part = 0
+    try:
+        if total_return is not None and pd.notna(total_return):
+            profit_part = int(float(total_return) * 100)
+    except Exception:
+        profit_part = 0
+    parts.append(f'p{profit_part}')
+    parts.append(now.strftime('%m%d%H%M'))
     return '_'.join(parts) + '.html'
 
 
@@ -1795,6 +1816,60 @@ def _append_backtest_signal_scores(tables, loaded):
                     except Exception:
                         score = None
             row.insert(6 if len(row) >= 6 else len(row), _fmt(score))
+    return tables
+
+
+def _append_backtest_trade_metrics(tables, trades):
+    """backtest 信号质量表：实际卖出信号行追加持仓天数和收益率。"""
+    def _date_text(value):
+        try:
+            return pd.Timestamp(value).strftime('%Y-%m-%d')
+        except Exception:
+            return str(value)
+
+    exits = {}
+    for trade in trades or []:
+        if str(trade.get('exit_reason') or '') != 'signal':
+            continue
+        key = (str(trade.get('strategy_key') or ''),
+               str(trade.get('symbol') or ''),
+               _date_text(trade.get('exit_date')))
+        exits[key] = (trade.get('holding_days'), trade.get('return'))
+
+    for table in tables or []:
+        key = str(table.get('key') or '')
+        headers = list(table.get('headers') or [])
+        for name in ('持仓天数', '收益率'):
+            if name not in headers:
+                headers.insert(max(0, len(headers) - 1), name)
+        table['headers'] = headers
+
+        for row in table.get('rows') or []:
+            if not row or len(row) < 4:
+                continue
+            metrics = None
+            if str(row[3]).startswith('卖出'):
+                metrics = exits.get((key, str(row[1]), str(row[0])))
+            hold_text = ''
+            return_text = ''
+            signal_text = str(row[3])
+            if (signal_text.startswith('买入')
+                    and signal_text.endswith('*')):
+                hold_text = '*'
+            if metrics is not None:
+                hold_days, ret = metrics
+                if hold_days is not None:
+                    try:
+                        hold_text = str(int(hold_days))
+                    except Exception:
+                        hold_text = ''
+                if ret is not None:
+                    try:
+                        return_text = f'{float(ret) * 100:.2f}%'
+                    except Exception:
+                        return_text = ''
+            # 插在最后一列“信号原因”之前。
+            row[-1:-1] = [hold_text, return_text]
     return tables
 
 
@@ -6035,7 +6110,6 @@ def _onestock_signal_exit_detail(sk, df, d, hold, market_state=None):
             try:
                 upper, middle, lower = _bollinger_values(df)
                 dif, dea, bar = _macd_values(df)
-                ma5 = pd.to_numeric(df['MA5'], errors='coerce')
                 kdj_k, kdj_d = _kdj_values(df)
                 rsi14 = _rsi14_values(df)
                 _upper = float(upper.iloc[pos])
@@ -6152,15 +6226,14 @@ def _onestock_signal_exit_detail(sk, df, d, hold, market_state=None):
                 kdj_death = (pos > 0
                              and kdj_k.iloc[pos - 1] >= kdj_d.iloc[pos - 1]
                              and kdj_k.iloc[pos] < kdj_d.iloc[pos])
-                sell_kdj_base = (st == '震荡' and kdj_death
-                                 and kdj_d.iloc[pos] > 80)
-                macd_bar_down = (pos > 0 and bar.iloc[pos] < bar.iloc[pos - 1])
-                price_below_ma5 = c < float(ma5.iloc[pos])
+                kdj_d_max3 = kdj_d.iloc[max(0, pos - 2):pos + 1].max()
+                kdj_j = _kdj_j_values(df)
+                kdj_j_max3 = kdj_j.iloc[max(0, pos - 2):pos + 1].max()
+                sell_kdj_base = kdj_death
                 if (_sell_conditions(
                         sell_kdj_base,
-                        whitelist=[price_below_ma5, macd_bar_down,
-                                   boll_near_upper],
-                        blacklist=[])):
+                        whitelist=[kdj_d_max3 > 80 and kdj_j_max3 > 100],
+                        blacklist=[c < float(middle.iloc[pos])])):
                     reasons.append(boma_signal_reason('卖出信号KDJ'))
                 if sell3:
                     reasons.append(boma_signal_reason('卖出信号ATR'))
@@ -6251,6 +6324,8 @@ def _onestock_signal_entry_detail(sk, df, d):
             boll_near_lower = c < _lower + (_middle - _lower) / 2
             boll_near_upper = c > _upper - (_upper - _middle) / 2
             ma20 = pd.to_numeric(df['MA20'], errors='coerce')
+            ma60 = (pd.to_numeric(df['MA60'], errors='coerce')
+                    if 'MA60' in df.columns else close.rolling(60).mean())
             ma20_val = float(ma20.iloc[pos])
             ma20_prev = (float(ma20.iloc[pos - 1]) if pos > 0 else None)
             ma20_prev2 = (float(ma20.iloc[pos - 2]) if pos > 1 else None)
@@ -6380,11 +6455,13 @@ def _onestock_signal_entry_detail(sk, df, d):
             buy_kdj_base = (stk_state == '震荡' and kdj_golden
                             and kdj_k.iloc[pos] < 20)
             macd_bar_up = (pos > 0 and bar.iloc[pos] > bar.iloc[pos - 1])
+            kdj_buy_blacklist = (ma5.iloc[pos] < ma20.iloc[pos]
+                                 < ma60.iloc[pos])
             if (_buy_conditions(
                     buy_kdj_base,
                     whitelist=[price_above_ma5, macd_bar_up,
                                boll_near_lower],
-                    blacklist=[])):
+                    blacklist=[kdj_buy_blacklist])):
                 reasons.append(boma_signal_reason('买入信号KDJ'))
             if reasons:
                 return '/'.join(reasons)
@@ -6399,7 +6476,8 @@ def _run_onestock_backtest(symbols, start_date, end_date, strat_keys, strat_enha
                            file_part='portfolio', replace_on_buy=0,
                            down_loss_sell=False, verbose=False, num_positions=1,
                            pool_file=None, message='', swbuy_mask=None,
-                           swsell_mask=None):
+                           swsell_mask=None, switch_mask=None,
+                           maxdrawdown=None, limit_mask=None):
     """backtest 持仓轮动回测（最多同时持有 num_positions 只）
 
     num_positions=1 即原单持仓轮动：空仓时按 -g 策略顺序寻找买入信号，用全部资金买入，
@@ -6741,33 +6819,6 @@ def _run_onestock_backtest(symbols, start_date, end_date, strat_keys, strat_enha
         _print_section('卖出信号分组收益')
         _print_table(*sell_reason_table, disable_numparse=True)
 
-    # 交易明细
-    trade_headers = ['买入日期', '卖出日期', '股票代码', '策略', '买入价', '卖出价',
-                     '持股数', '持仓天数', '收益率', '盈亏额', '买入原因', '卖出原因']
-    reason_map = {'signal': '信号', 'end': '期末平仓', 'replace': '换股',
-                  'downloss': '大盘下跌/震荡止损'}
-    trade_rows = []
-    for t in trades:
-        pnl = (t['exit_price'] - t['entry_price']) * t['position']
-        trade_rows.append([
-            pd.Timestamp(t['entry_date']).strftime('%Y-%m-%d'),
-            pd.Timestamp(t['exit_date']).strftime('%Y-%m-%d'),
-            t['symbol'], t['strategy'],
-            f"{t['entry_price']:.3f}", f"{t['exit_price']:.3f}",
-            f"{t['position']:.0f}", t['holding_days'],
-            f"{t['return'] * 100:.2f}%", f"{pnl:,.0f}",
-            t.get('entry_reason_detail') or _signal_reason(t.get('strategy', ''), 1),
-            t.get('exit_reason_detail') or reason_map.get(
-                t['exit_reason'], t['exit_reason']),
-        ])
-    if trade_rows:
-        # 汇总行：统计持仓天数/收益率/盈亏额合计
-        _pnl_sum = sum((t['exit_price'] - t['entry_price']) * t['position'] for t in trades)
-        _hd_sum = sum(t['holding_days'] for t in trades)
-        _ret_sum = sum(t['return'] for t in trades)
-        trade_rows.append(['汇总', '', '', '', '', '', '', _hd_sum,
-                           f'{_ret_sum * 100:.2f}%', f'{_pnl_sum:,.0f}', '', ''])
-
     charts_html = ''
     chart_path = None
     if verbose:
@@ -6902,6 +6953,7 @@ def _run_onestock_backtest(symbols, start_date, end_date, strat_keys, strat_enha
                 quality_records)
             _mark_backtest_traded_signals(signal_quality_tables, trades)
             _append_backtest_signal_scores(signal_quality_tables, loaded)
+            _append_backtest_trade_metrics(signal_quality_tables, trades)
         except Exception:
             signal_quality_tables = []
 
@@ -6911,14 +6963,13 @@ def _run_onestock_backtest(symbols, start_date, end_date, strat_keys, strat_enha
         if verbose and buy_reason_table is not None:
             tables.append(('买入信号分组收益', *buy_reason_table))
             tables.append(('卖出信号分组收益', *sell_reason_table))
-        if trade_rows:
-            tables.append(('交易明细', trade_headers, trade_rows))
         _sources = [d[0].attrs.get('source') for d in loaded.values() if d]
-        _strat_names = [_strat_label(k) for k in source_keys]
-        _report_filename = 'back_' + _backtest_report_filename(
-            file_part, _strat_names, start_date, end_date,
-            swbuy_mask=swbuy_mask, swsell_mask=swsell_mask,
-            total_return=total_return, num_positions=max_positions)
+        _report_filename = _backtest_report_filename(
+            file_part, start_date, end_date,
+            maxdrawdown=maxdrawdown, limit=limit_mask,
+            switch_mask=switch_mask, swbuy_mask=swbuy_mask,
+            swsell_mask=swsell_mask, total_return=total_return,
+            num_positions=max_positions)
 
         html_path = _generate_backtest_html(
             (f'单持仓轮动({len(loaded)}只)' if max_positions == 1
@@ -7090,7 +7141,7 @@ def backtest_cmd(symbol, symbol_file, random, strategy, start, end, duration, ca
         elif symbol_file:
             _file_part = os.path.splitext(os.path.basename(symbol_file))[0]
         else:
-            _file_part = '-'.join(str(symbol or '').split())
+            _file_part = '_'.join(_split_symbol_tokens(symbol))
 
         # backtest 固定采用单持仓轮动流程（原 --onestock），不再提供普通批量/单股回测入口
         _run_onestock_backtest(
@@ -7099,7 +7150,9 @@ def backtest_cmd(symbol, symbol_file, random, strategy, start, end, duration, ca
             file_part=_file_part, replace_on_buy=0,
             verbose=verbose, num_positions=num_positions,
             pool_file=symbol_file, message=message,
-            swbuy_mask=swbuy_mask, swsell_mask=swsell_mask)
+            swbuy_mask=swbuy_mask, swsell_mask=swsell_mask,
+            switch_mask=switch_mask, maxdrawdown=atr_stop_ratio,
+            limit_mask=limit)
         return
 
         # 以下为原批量/单股回测路径，CLI 已固定走单持仓轮动流程，保留代码供内部参考。
@@ -7418,9 +7471,12 @@ def backtest_cmd(symbol, symbol_file, random, strategy, start, end, duration, ca
                         html_tables.append(
                             (f'详细交易信息 - {r["symbol"]} {r["strategy"]}', _th, _tr))
 
-            # 合并报告文件名：backtest_<file>_<start>_<end>_<策略名>_<mmddHHMM>.html
-            _combined_filename = 'backtest_' + _backtest_report_filename(
-                _file_part, strat_names, start_date, end_date)
+            # 合并报告文件名：back_<股票池>_<开始>_<结束>_<选项>_<收益率>_<时间>.html
+            _combined_filename = _backtest_report_filename(
+                _file_part, start_date, end_date,
+                maxdrawdown=atr_stop_ratio, limit=limit,
+                switch_mask=switch_mask, swbuy_mask=swbuy_mask,
+                swsell_mask=swsell_mask, num_positions=num_positions)
 
             # 生成 HTML 报告
             try:
@@ -7501,7 +7557,10 @@ def backtest_cmd(symbol, symbol_file, random, strategy, start, end, duration, ca
                         _sym, start_date, end_date, capital, tables=_sym_tables,
                         charts_html=sym_charts.get(_sym, ''),
                         report_filename=_backtest_report_filename(
-                            _sym, strat_names, start_date, end_date),
+                            _sym, start_date, end_date,
+                            maxdrawdown=atr_stop_ratio, limit=limit,
+                            switch_mask=switch_mask, swbuy_mask=swbuy_mask,
+                            swsell_mask=swsell_mask, num_positions=num_positions),
                         source_label=_format_sources(
                             r.get('source') for r in _sym_results),
                     )
@@ -7626,7 +7685,10 @@ def backtest_cmd(symbol, symbol_file, random, strategy, start, end, duration, ca
                     symbol, start_date, end_date, capital,
                     tables=tables, charts_html=charts_html,
                     report_filename=_backtest_report_filename(
-                        symbol, strat_names, start_date, end_date),
+                        symbol, start_date, end_date,
+                        maxdrawdown=atr_stop_ratio, limit=limit,
+                        switch_mask=switch_mask, swbuy_mask=swbuy_mask,
+                        swsell_mask=swsell_mask, num_positions=num_positions),
                     source_label=src_used,
                 )
             except Exception as e:
@@ -7699,7 +7761,10 @@ def backtest_cmd(symbol, symbol_file, random, strategy, start, end, duration, ca
                 f'{symbol} {sname}'.strip(), start_date, end_date, capital,
                 tables=tables, charts_html=charts_html,
                 report_filename=_backtest_report_filename(
-                    symbol, [sname], start_date, end_date),
+                    symbol, start_date, end_date,
+                    maxdrawdown=atr_stop_ratio, limit=limit,
+                    switch_mask=switch_mask, swbuy_mask=swbuy_mask,
+                    swsell_mask=swsell_mask, num_positions=num_positions),
                 source_label=src_used,
             )
         except Exception as e:

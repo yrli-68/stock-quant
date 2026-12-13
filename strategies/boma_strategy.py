@@ -25,8 +25,9 @@
         卖出信号MACD2 = 个股趋势=跌势 AND MACD死叉
         卖出信号TREND = 个股趋势进入跌势 AND 大盘趋势=跌势
                        黑名单: close<BOLL下轨 / RSI14<20
-        卖出信号KDJ = 个股趋势=震荡 AND KDJ死叉 AND D>80
-                       AND (close<MA5 OR MACD柱减小)
+        卖出信号KDJ = KDJ死叉
+                       白名单: KDJ_D近3日最大值>80 AND KDJ_J近3日最大值>100
+                       黑名单: price<BOLL中轨
 
 信号编号:
     B1 买入信号BOLL  B2 买入信号MACD1  B3 买入信号MACD2
@@ -466,6 +467,7 @@ class BOMAStrategy(Strategy):
             boll_near_lower = c < _lower + (_middle - _lower) / 2
             boll_near_upper = c > _upper - (_upper - _middle) / 2
             ma20 = df['MA20'] if 'MA20' in df.columns else close.rolling(20).mean()
+            ma60 = df['MA60'] if 'MA60' in df.columns else close.rolling(60).mean()
             ma20_val = float(ma20.iloc[pos])
             ma20_prev = (float(ma20.iloc[pos - 1]) if pos > 0 else None)
             ma20_prev2 = (float(ma20.iloc[pos - 2]) if pos > 1 else None)
@@ -628,12 +630,14 @@ class BOMAStrategy(Strategy):
                                 and kdj_k.iloc[pos] < 20)
                 macd_bar_up = (pos > 0
                                and bar.iloc[pos] > bar.iloc[pos - 1])
+                kdj_buy_blacklist = (ma5.iloc[pos] < ma20.iloc[pos]
+                                     < ma60.iloc[pos])
                 if (_sw_enabled(SIGNAL_KDJ_BUY)
                         and _buy_conditions(
                             buy_kdj_base,
                             whitelist=[price_above_ma5, macd_bar_up,
                                        boll_near_lower],
-                            blacklist=[])):
+                            blacklist=[kdj_buy_blacklist])):
                     reasons.append(boma_signal_reason(SIGNAL_KDJ_BUY))
             else:
                 adx = (df['ADX14'] if 'ADX14' in df.columns
@@ -698,16 +702,14 @@ class BOMAStrategy(Strategy):
 
                 kdj_death = (kdj_k.iloc[pos - 1] >= kdj_d.iloc[pos - 1]
                              and kdj_k.iloc[pos] < kdj_d.iloc[pos])
-                sell_kdj_base = (stk_state == '震荡' and kdj_death
-                                 and kdj_d.iloc[pos] > 80)
-                macd_bar_down = (pos > 0
-                                 and bar.iloc[pos] < bar.iloc[pos - 1])
+                kdj_d_max3 = kdj_d.iloc[max(0, pos - 2):pos + 1].max()
+                kdj_j_max3 = kdj_j.iloc[max(0, pos - 2):pos + 1].max()
+                sell_kdj_base = kdj_death
                 if (_sw_enabled(SIGNAL_KDJ_SELL)
                         and _sell_conditions(
                             sell_kdj_base,
-                            whitelist=[price_below_ma5, macd_bar_down,
-                                       boll_near_upper],
-                            blacklist=[])):
+                            whitelist=[kdj_d_max3 > 80 and kdj_j_max3 > 100],
+                            blacklist=[c < float(middle.iloc[pos])])):
                     reasons.append(boma_signal_reason(SIGNAL_KDJ_SELL))
                 if (self.use_atr_stop and _sw_enabled(SIGNAL_ATR_SELL)):
                     last_sell = None
@@ -774,6 +776,7 @@ class BOMAStrategy(Strategy):
         ma10 = df['MA10'] if 'MA10' in df.columns else close.rolling(10).mean()
         price_above_ma5 = close > ma5
         ma20 = df['MA20'] if 'MA20' in df.columns else close.rolling(20).mean()
+        ma60 = df['MA60'] if 'MA60' in df.columns else close.rolling(60).mean()
         bias20 = (close - ma20) / ma20.where(ma20 != 0)
         bias_range = (bias20 > -0.10) & (bias20 < 0)
         ma20_drop = ma20.shift(1) - ma20
@@ -901,11 +904,12 @@ class BOMAStrategy(Strategy):
                      else pd.Series(False, index=df.index))
 
         buy_kdj_base = st_neutral & kdj_golden_cross & (kdj_k < 20)
+        kdj_buy_blacklist = (ma5 < ma20) & (ma20 < ma60)
         buy_kdj = (_buy_conditions(
                        buy_kdj_base,
                        whitelist=[price_above_ma5, bar > bar.shift(1),
                                   boll_near_lower],
-                       blacklist=[])
+                       blacklist=[kdj_buy_blacklist])
                    if _sw_enabled(SIGNAL_KDJ_BUY)
                    else pd.Series(False, index=df.index))
 
@@ -970,12 +974,13 @@ class BOMAStrategy(Strategy):
                       if _sw_enabled(SIGNAL_TREND_SELL)
                       else pd.Series(False, index=df.index))
 
-        sell_kdj_base = st_neutral & kdj_death_cross & (kdj_d > 80)
+        sell_kdj_base = kdj_death_cross
+        kdj_d_max3 = kdj_d.rolling(3).max()
+        kdj_j_max3 = kdj_j.rolling(3).max()
         sell_kdj = (_sell_conditions(
                         sell_kdj_base,
-                        whitelist=[close < ma5, bar < bar.shift(1),
-                                   boll_near_upper],
-                        blacklist=[])
+                        whitelist=[(kdj_d_max3 > 80) & (kdj_j_max3 > 100)],
+                        blacklist=[close < middle])
                     if _sw_enabled(SIGNAL_KDJ_SELL)
                     else pd.Series(False, index=df.index))
 
