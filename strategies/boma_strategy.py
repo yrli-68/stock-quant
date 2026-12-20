@@ -6,35 +6,39 @@
     买入1 = BOLL 下轨反弹
             白名单(≥2/4): BAR>BAR[1] / close>MA5 / (ADX>20 AND +DI>-DI) / DIF>0
             黑名单: ADX14>30 AND MA20<MA20[1] AND (MA20[1]-MA20)>(MA20[2]-MA20[1])
-    买入2 = 买入信号MACD1(B2) OR 买入信号MACD2(B3) OR 买入信号TREND(B5) OR 买入信号KDJ(B6)
+    买入2 = 买入信号MACD1(B2) OR 买入信号MACD2(B3) OR 买入信号TREND(B5) OR 买入信号KDJ(B6) OR 买入信号SAR(B7)
         买入信号MACD1 = MACD金叉 AND DIF>=0
                        白名单(≥1/2): (ADX>20 AND +DI>-DI) / close>MA5
                        黑名单: ADX14<20 / (近3日累计涨幅>15% AND CLV<0.3)
         买入信号MACD2 = MACD[1]金叉 AND DIF[1]<0
                        白名单(≥2/3): BAR>BAR[1]>BAR[2] / 成交量>5日均量 / ADX>20 AND -DI下行 AND +DI上行
-                       黑名单: close<MA10 / ADX14<20 / (近3日累计涨幅>15% AND CLV<0.3)
+                       黑名单: close<MA20 / ADX14<20
         买入信号TREND = 个股进入涨势 AND (大盘涨势 AND ADXR<=ADX AND close<BOLL上轨 AND RSI14<80)
-        买入信号KDJ = 个股趋势=震荡 AND KDJ金叉 AND K<20
-                       AND (close>MA5 OR MACD柱加大)
+        买入信号KDJ = KDJ金叉
+                       白名单: 5日最低价创新低 AND K/D不创新低 AND ADX>20
+        买入信号SAR = close[2]<SAR[2] AND close[1]>=SAR[1] AND close>=SAR
+                       白名单: ADX14[1]>20 AND +DI[1]<-DI[1] AND close[1]<MA60[1]
 
 卖出 = 卖出1 OR 卖出2
     卖出1 = BOLL 上轨回落 AND (DIF拐头向下 OR MACD红柱连续2根缩短)
-    卖出2 = 卖出信号MACD1(S3) OR 卖出信号MACD2(S4) OR 卖出信号TREND(S6) OR 卖出信号KDJ(S7)
+    卖出2 = 卖出信号MACD1(S3) OR 卖出信号MACD2(S4) OR 卖出信号TREND(S6) OR 卖出信号KDJ(S7) OR 卖出信号SAR(S8)
         卖出信号MACD1 = MACD死叉 AND DIF<0
                        白名单(≥2/3): (ADX14>20 AND +DI<-DI) / (close<MA20 AND RSI14<50) / close<BOLL_MIDDLE
-        卖出信号MACD2 = 个股趋势=跌势 AND MACD死叉
+        卖出信号MACD2 = MACD死叉
         卖出信号TREND = 个股趋势进入跌势 AND 大盘趋势=跌势
                        黑名单: close<BOLL下轨 / RSI14<20
         卖出信号KDJ = KDJ死叉
                        白名单: KDJ_D近3日最大值>80 AND KDJ_J近3日最大值>100
                        黑名单: price<BOLL中轨
+        卖出信号SAR = close[2]>SAR[2] AND close[1]<=SAR[1] AND close<=SAR
+                       白名单(≥1/2): +DI[1]>-DI[1] / close.shift(1)>MA20.shift(1)
 
 信号编号:
     B1 买入信号BOLL  B2 买入信号MACD1  B3 买入信号MACD2
-    B4 买入信号ADX   B5 买入信号TREND  B6 买入信号KDJ
+    B4 买入信号ADX   B5 买入信号TREND  B6 买入信号KDJ   B7 买入信号SAR
     S1 卖出信号BOLL1 S2 卖出信号BOLL2  S3 卖出信号MACD1
     S4 卖出信号MACD2 S5 卖出信号ATR    S6 卖出信号TREND
-    S7 卖出信号KDJ
+    S7 卖出信号KDJ   S8 卖出信号SAR
 """
 
 import numpy as np
@@ -42,7 +46,7 @@ import pandas as pd
 
 from core.strategy import Strategy
 from core.indicators import (calc_adx, calc_adxr, calc_atr, calc_bollinger,
-                             calc_clv, calc_kdj, calc_macd, calc_rsi,
+                             calc_kdj, calc_macd, calc_rsi, calc_sar,
                              update_atr_trailing_stop,
                              adjust_atr_stop_multiplier)
 
@@ -56,6 +60,7 @@ SIGNAL_MACD2_BUY = '买入信号MACD2'
 SIGNAL_ADX_BUY = '买入信号ADX'
 SIGNAL_TREND_BUY = '买入信号TREND'
 SIGNAL_KDJ_BUY = '买入信号KDJ'
+SIGNAL_SAR_BUY = '买入信号SAR'
 SIGNAL_BOLL1_SELL = '卖出信号BOLL1'
 SIGNAL_BOLL2_SELL = '卖出信号BOLL2'
 SIGNAL_MACD_SELL = '卖出信号MACD'  # 兼容旧配置：作为 MACD1/MACD2 的总开关
@@ -64,16 +69,18 @@ SIGNAL_MACD2_SELL = '卖出信号MACD2'
 SIGNAL_ATR_SELL = '卖出信号ATR'
 SIGNAL_TREND_SELL = '卖出信号TREND'
 SIGNAL_KDJ_SELL = '卖出信号KDJ'
+SIGNAL_SAR_SELL = '卖出信号SAR'
 ATR_MAX_DRAWDOWN = 0.20
 
 # --swbuy / --swsell 的位置顺序，与文档和 CLI 帮助保持一致
 _BUY_SIGNAL_ORDER = (
     SIGNAL_BOLL_BUY, SIGNAL_MACD1_BUY, SIGNAL_MACD2_BUY,
-    SIGNAL_ADX_BUY, SIGNAL_TREND_BUY, SIGNAL_KDJ_BUY)
+    SIGNAL_ADX_BUY, SIGNAL_TREND_BUY, SIGNAL_KDJ_BUY,
+    SIGNAL_SAR_BUY)
 _SELL_SIGNAL_ORDER = (
     SIGNAL_BOLL1_SELL, SIGNAL_BOLL2_SELL, SIGNAL_MACD1_SELL,
     SIGNAL_MACD2_SELL, SIGNAL_ATR_SELL, SIGNAL_TREND_SELL,
-    SIGNAL_KDJ_SELL)
+    SIGNAL_KDJ_SELL, SIGNAL_SAR_SELL)
 
 SIGNAL_NUMBERS = {
     SIGNAL_BOLL_BUY: 'B1',
@@ -82,6 +89,7 @@ SIGNAL_NUMBERS = {
     SIGNAL_ADX_BUY: 'B4',
     SIGNAL_TREND_BUY: 'B5',
     SIGNAL_KDJ_BUY: 'B6',
+    SIGNAL_SAR_BUY: 'B7',
     SIGNAL_BOLL1_SELL: 'S1',
     SIGNAL_BOLL2_SELL: 'S2',
     SIGNAL_MACD1_SELL: 'S3',
@@ -89,6 +97,7 @@ SIGNAL_NUMBERS = {
     SIGNAL_ATR_SELL: 'S5',
     SIGNAL_TREND_SELL: 'S6',
     SIGNAL_KDJ_SELL: 'S7',
+    SIGNAL_SAR_SELL: 'S8',
 }
 
 
@@ -201,11 +210,11 @@ def _kdj_j_values(df):
     return calc_kdj(df)['J']
 
 
-def _clv_values(df):
-    """优先复用预热期已计算的 CLV 列。"""
-    if 'CLV' in df.columns:
-        return pd.to_numeric(df['CLV'], errors='coerce')
-    return calc_clv(df)
+def _sar_values(df):
+    """优先复用预热期已计算的 SAR 列。"""
+    if 'SAR' in df.columns:
+        return pd.to_numeric(df['SAR'], errors='coerce')
+    return calc_sar(df)
 
 
 _CONDITION_SWITCHES = '111111'
@@ -312,9 +321,9 @@ def _global_buy_blacklist_series(df, kdj_d=None, kdj_j=None,
                 else pd.Series(False, index=df.index))
     close = pd.to_numeric(df['close'], errors='coerce')
     return [
-        (kdj_d > 80) & (kdj_j > 100),
-        pd.to_numeric(rsi14, errors='coerce') > 80,
-        close > boll_upper,
+        (kdj_d > 85) & (kdj_j > 100),
+        pd.to_numeric(rsi14, errors='coerce') > 85,
+        close > boll_upper * 1.05,
         all_bear,
     ]
 
@@ -428,7 +437,7 @@ class BOMAStrategy(Strategy):
                  use_atr_stop=False):
         super().__init__(name=name)
         self.use_atr_stop = bool(use_atr_stop)
-        self.atr_stop_multiplier = 2.0
+        self.atr_stop_multiplier = 2.5
         self.boll_period = boll_period
         self.boll_std = boll_std
         self.macd_fast = macd_fast
@@ -454,7 +463,6 @@ class BOMAStrategy(Strategy):
             rsi6 = calc_rsi(df, 6)
             rsi12 = calc_rsi(df, 12)
             ma5 = df['MA5'] if 'MA5' in df.columns else close.rolling(5).mean()
-            ma10 = df['MA10'] if 'MA10' in df.columns else close.rolling(10).mean()
             rsi_order = rsi6.iloc[pos] > rsi12.iloc[pos]
             price_above_ma5 = c > float(ma5.iloc[pos])
             price_below_ma5 = c < float(ma5.iloc[pos])
@@ -554,13 +562,6 @@ class BOMAStrategy(Strategy):
                         (float(upper.iloc[pos]) - float(upper.iloc[pos - 1]))
                         >= (float(middle.iloc[pos])
                             - float(middle.iloc[pos - 1])))
-                clv = _clv_values(df)
-                hot_low_clv = False
-                if pos >= 3 and pd.notna(close.iloc[pos - 3]) and close.iloc[pos - 3] > 0:
-                    gain3 = close.iloc[pos] / close.iloc[pos - 3] - 1
-                    hot_low_clv = (gain3 > 0.15
-                                   and pd.notna(clv.iloc[pos])
-                                   and clv.iloc[pos] < 0.3)
                 buy_boll_base = lower_rebound
                 if (_sw_enabled(SIGNAL_BOLL_BUY)
                         and _buy_conditions(
@@ -575,14 +576,13 @@ class BOMAStrategy(Strategy):
                 buy_macd1_base = golden and dif.iloc[pos] >= 0
                 buy_macd1_whitelist = [
                     adx.iloc[pos] > 20 and pdi.iloc[pos] > mdi.iloc[pos],
-                    price_above_ma5,
                 ]
                 if (_sw_enabled(SIGNAL_MACD1_BUY)
                         and _buy_conditions(
                             buy_macd1_base,
                             whitelist=buy_macd1_whitelist,
                             blacklist=[adx.iloc[pos] < 20,
-                                       hot_low_clv])):
+                                       c < ma20_val])):
                     reasons.append(boma_signal_reason(SIGNAL_MACD1_BUY))
 
                 macd2_golden_prev = (
@@ -602,9 +602,8 @@ class BOMAStrategy(Strategy):
                         and _buy_conditions(
                             buy_macd2_base,
                             whitelist=[bar_up_2, vol_ok, di_turn],
-                            blacklist=[c < float(ma10.iloc[pos]),
-                                       adx.iloc[pos] < 20,
-                                       hot_low_clv])):
+                            blacklist=[c < ma20_val,
+                                       adx.iloc[pos] < 20])):
                     reasons.append(boma_signal_reason(SIGNAL_MACD2_BUY))
 
                 buy_adx_base = (adx.iloc[pos] > 25 and cross_up
@@ -621,24 +620,44 @@ class BOMAStrategy(Strategy):
                                   and rsi14.iloc[pos] < 80)
                 if (_sw_enabled(SIGNAL_TREND_BUY)
                         and _buy_conditions(
-                            buy_trend_base, whitelist=[], blacklist=[])):
+                            buy_trend_base, whitelist=[],
+                            blacklist=[adx.iloc[pos] < 20])):
                     reasons.append(boma_signal_reason(SIGNAL_TREND_BUY))
 
                 kdj_golden = (kdj_k.iloc[pos - 1] <= kdj_d.iloc[pos - 1]
                               and kdj_k.iloc[pos] > kdj_d.iloc[pos])
-                buy_kdj_base = (stk_state == '震荡' and kdj_golden
-                                and kdj_k.iloc[pos] < 20)
-                macd_bar_up = (pos > 0
-                               and bar.iloc[pos] > bar.iloc[pos - 1])
-                kdj_buy_blacklist = (ma5.iloc[pos] < ma20.iloc[pos]
-                                     < ma60.iloc[pos])
+                buy_kdj_base = kdj_golden
+                kdj_buy_whitelist = False
+                if pos >= 5:
+                    low = pd.to_numeric(df['low'], errors='coerce')
+                    kdj_buy_whitelist = (
+                        low.iloc[pos] < low.iloc[pos - 5:pos].min()
+                        and kdj_k.iloc[pos]
+                        >= kdj_k.iloc[pos - 5:pos].min()
+                        and kdj_d.iloc[pos]
+                        >= kdj_d.iloc[pos - 5:pos].min()
+                        and adx.iloc[pos] > 20)
                 if (_sw_enabled(SIGNAL_KDJ_BUY)
                         and _buy_conditions(
                             buy_kdj_base,
-                            whitelist=[price_above_ma5, macd_bar_up,
-                                       boll_near_lower],
-                            blacklist=[kdj_buy_blacklist])):
+                            whitelist=[kdj_buy_whitelist],
+                            blacklist=[])):
                     reasons.append(boma_signal_reason(SIGNAL_KDJ_BUY))
+                sar = _sar_values(df)
+                buy_sar_base = (pos >= 2
+                                and close.iloc[pos - 2] < sar.iloc[pos - 2]
+                                and close.iloc[pos - 1] >= sar.iloc[pos - 1]
+                                and c >= sar.iloc[pos])
+                buy_sar_whitelist = [
+                    pos > 0 and adx.iloc[pos - 1] > 20
+                    and pdi.iloc[pos - 1] < mdi.iloc[pos - 1]
+                    and close.iloc[pos - 1] < float(ma60.iloc[pos - 1]),
+                ]
+                if (_sw_enabled(SIGNAL_SAR_BUY)
+                        and _buy_conditions(
+                            buy_sar_base, whitelist=buy_sar_whitelist,
+                            blacklist=[])):
+                    reasons.append(boma_signal_reason(SIGNAL_SAR_BUY))
             else:
                 adx = (df['ADX14'] if 'ADX14' in df.columns
                        else calc_adx(df)['ADX'])
@@ -654,16 +673,20 @@ class BOMAStrategy(Strategy):
                 dif_falling = pos > 0 and dif.iloc[pos] < dif.iloc[pos - 1]
                 is_bull = stk_state == '涨势'
                 is_nonbull = stk_state in ('震荡', '跌势')
+                macd_red_bar_up = (pos > 0 and bar.iloc[pos] > 0
+                                   and bar.iloc[pos] > bar.iloc[pos - 1])
                 sell_boll1_base = is_bull and break_mid and adx_falling
                 if (_sw_enabled(SIGNAL_BOLL1_SELL)
                         and _sell_conditions(
-                            sell_boll1_base, whitelist=[], blacklist=[])):
+                            sell_boll1_base, whitelist=[],
+                            blacklist=[macd_red_bar_up])):
                     reasons.append(boma_signal_reason(SIGNAL_BOLL1_SELL))
 
                 sell_boll2_base = is_nonbull and upper_pullback and dif_falling
                 if (_sw_enabled(SIGNAL_BOLL2_SELL)
                         and _sell_conditions(
-                            sell_boll2_base, whitelist=[], blacklist=[])):
+                            sell_boll2_base, whitelist=[],
+                            blacklist=[macd_red_bar_up])):
                     reasons.append(boma_signal_reason(SIGNAL_BOLL2_SELL))
 
                 death = (dif.iloc[pos - 1] >= dea.iloc[pos - 1]
@@ -682,11 +705,13 @@ class BOMAStrategy(Strategy):
                             blacklist=[])):
                     reasons.append(boma_signal_reason(SIGNAL_MACD1_SELL))
 
-                sell_macd2_base = stk_state == '跌势' and death
+                sell_macd2_base = death
                 if (_sw_enabled(SIGNAL_MACD_SELL)
                         and _sw_enabled(SIGNAL_MACD2_SELL)
                         and _sell_conditions(
-                            sell_macd2_base, whitelist=[], blacklist=[])):
+                            sell_macd2_base,
+                            whitelist=[adx.iloc[pos] > 20],
+                            blacklist=[c > ma20_val])):
                     reasons.append(boma_signal_reason(SIGNAL_MACD2_SELL))
 
                 sell_trend_base = (state == '跌势' and stk_enter_bear)
@@ -711,6 +736,22 @@ class BOMAStrategy(Strategy):
                             whitelist=[kdj_d_max3 > 80 and kdj_j_max3 > 100],
                             blacklist=[c < float(middle.iloc[pos])])):
                     reasons.append(boma_signal_reason(SIGNAL_KDJ_SELL))
+                sar = _sar_values(df)
+                sell_sar_base = (pos >= 2
+                                 and close.iloc[pos - 2] > sar.iloc[pos - 2]
+                                 and close.iloc[pos - 1] <= sar.iloc[pos - 1]
+                                 and c <= sar.iloc[pos])
+                sell_sar_whitelist = [
+                    pos > 0 and pdi.iloc[pos - 1] > mdi.iloc[pos - 1],
+                    pos > 0 and close.iloc[pos - 1]
+                    > float(ma20.iloc[pos - 1]),
+                ]
+                if (_sw_enabled(SIGNAL_SAR_SELL)
+                        and _sell_conditions(
+                            sell_sar_base,
+                            whitelist=sell_sar_whitelist,
+                            blacklist=[])):
+                    reasons.append(boma_signal_reason(SIGNAL_SAR_SELL))
                 if (self.use_atr_stop and _sw_enabled(SIGNAL_ATR_SELL)):
                     last_sell = None
                     for j in range(pos - 1, -1, -1):
@@ -726,7 +767,7 @@ class BOMAStrategy(Strategy):
                     if entry is not None:
                         atr = (df['ATR14'] if 'ATR14' in df.columns
                                else calc_atr(df))
-                        states = df.attrs.get('market_states')
+                        states = st_states
                         if states is not None and len(states) > 0:
                             try:
                                 states = states.reindex(df.index, method='ffill')
@@ -734,9 +775,10 @@ class BOMAStrategy(Strategy):
                                 states = None
                         stop_price = None
                         for j in range(entry, pos + 1):
-                            st = states.iloc[j] if states is not None else None
+                            stock_state = (states.iloc[j]
+                                           if states is not None else None)
                             mult = adjust_atr_stop_multiplier(
-                                self.atr_stop_multiplier, st)
+                                self.atr_stop_multiplier, stock_state)
                             stop_price = update_atr_trailing_stop(
                                 close.iloc[j], atr.iloc[j], stop_price,
                                 multiplier=mult)
@@ -773,10 +815,10 @@ class BOMAStrategy(Strategy):
         minus_di = df['MINUS_DI'] if 'MINUS_DI' in df.columns else calc_adx(df)['MINUS_DI']
         rsi_order = rsi6 > rsi12
         ma5 = df['MA5'] if 'MA5' in df.columns else close.rolling(5).mean()
-        ma10 = df['MA10'] if 'MA10' in df.columns else close.rolling(10).mean()
         price_above_ma5 = close > ma5
         ma20 = df['MA20'] if 'MA20' in df.columns else close.rolling(20).mean()
         ma60 = df['MA60'] if 'MA60' in df.columns else close.rolling(60).mean()
+        sar = _sar_values(df)
         bias20 = (close - ma20) / ma20.where(ma20 != 0)
         bias_range = (bias20 > -0.10) & (bias20 < 0)
         ma20_drop = ma20.shift(1) - ma20
@@ -840,8 +882,6 @@ class BOMAStrategy(Strategy):
                            & (kdj_k < kdj_d))
 
         st_states = _get_stock_states(df)
-        st_neutral = ((st_states == '震荡') if st_states is not None
-                      else pd.Series(False, index=df.index))
         if st_states is not None:
             st_enter_bull = ((st_states == '涨势')
                              & st_states.shift(1).notna()
@@ -852,10 +892,6 @@ class BOMAStrategy(Strategy):
         else:
             st_enter_bull = pd.Series(False, index=df.index)
             st_enter_bear = pd.Series(False, index=df.index)
-
-        clv = _clv_values(df)
-        gain3 = close / close.shift(3).where(close.shift(3) != 0) - 1
-        hot_low_clv = (gain3 > 0.15) & (clv < 0.3)
 
         buy_boll_base = lower_rebound
         buy_boll = (_buy_conditions(
@@ -869,9 +905,8 @@ class BOMAStrategy(Strategy):
         buy_macd1_base = golden_cross & (dif >= 0)
         buy_macd1 = (_buy_conditions(
                          buy_macd1_base,
-                         whitelist=[adx_gt20 & pdi_gt_mdi,
-                                    price_above_ma5],
-                         blacklist=[adx < 20, hot_low_clv])
+                         whitelist=[adx_gt20 & pdi_gt_mdi],
+                         blacklist=[adx < 20, close < ma20])
                      if _sw_enabled(SIGNAL_MACD1_BUY)
                      else pd.Series(False, index=df.index))
 
@@ -885,7 +920,7 @@ class BOMAStrategy(Strategy):
                          buy_macd2_base,
                          whitelist=[macd2_bar_up, vol_above_ma5,
                                     macd2_di_turn],
-                         blacklist=[close < ma10, adx < 20, hot_low_clv])
+                         blacklist=[close < ma20, adx < 20])
                      if _sw_enabled(SIGNAL_MACD2_BUY)
                      else pd.Series(False, index=df.index))
 
@@ -899,22 +934,39 @@ class BOMAStrategy(Strategy):
         buy_trend_base = (mkt_bull & st_enter_bull & (adxr <= adx)
                           & (close < upper) & (rsi14 < 80))
         buy_trend = (_buy_conditions(
-                         buy_trend_base, whitelist=[], blacklist=[])
+                         buy_trend_base, whitelist=[],
+                         blacklist=[adx < 20])
                      if _sw_enabled(SIGNAL_TREND_BUY)
                      else pd.Series(False, index=df.index))
 
-        buy_kdj_base = st_neutral & kdj_golden_cross & (kdj_k < 20)
-        kdj_buy_blacklist = (ma5 < ma20) & (ma20 < ma60)
+        buy_kdj_base = kdj_golden_cross
+        low = pd.to_numeric(df['low'], errors='coerce')
+        kdj_buy_whitelist = (
+            (low < low.shift(1).rolling(5).min())
+            & (kdj_k >= kdj_k.shift(1).rolling(5).min())
+            & (kdj_d >= kdj_d.shift(1).rolling(5).min())
+            & (adx > 20))
         buy_kdj = (_buy_conditions(
                        buy_kdj_base,
-                       whitelist=[price_above_ma5, bar > bar.shift(1),
-                                  boll_near_lower],
-                       blacklist=[kdj_buy_blacklist])
+                       whitelist=[kdj_buy_whitelist],
+                       blacklist=[])
                    if _sw_enabled(SIGNAL_KDJ_BUY)
                    else pd.Series(False, index=df.index))
 
+        buy_sar_base = ((close.shift(2) < sar.shift(2))
+                        & (close.shift(1) >= sar.shift(1))
+                        & (close >= sar))
+        buy_sar = (_buy_conditions(
+                       buy_sar_base,
+                       whitelist=[(adx.shift(1) > 20)
+                                  & (plus_di.shift(1) < minus_di.shift(1))
+                                  & (close.shift(1) < ma60.shift(1))],
+                       blacklist=[])
+                   if _sw_enabled(SIGNAL_SAR_BUY)
+                   else pd.Series(False, index=df.index))
+
         buy_signal = (buy_boll | buy_macd1 | buy_macd2 | buy_adx
-                      | buy_trend | buy_kdj)
+                      | buy_trend | buy_kdj | buy_sar)
         # 全局买入黑名单：任意一条命中，禁止所有买入
         score_series = _composite_score_series(df)
         buy_signal = _apply_condition_groups(
@@ -925,27 +977,26 @@ class BOMAStrategy(Strategy):
                 score_series=score_series))
 
         if st_states is not None:
-            st_bull_mid = st_states.isin(['涨势', '震荡'])
-            st_bear_high = st_states.isin(['跌势'])
             is_bull = st_states == '涨势'
             is_nonbull = st_states.isin(['震荡', '跌势'])
         else:
-            st_bull_mid = pd.Series(False, index=df.index)
-            st_bear_high = pd.Series(False, index=df.index)
             is_bull = pd.Series(False, index=df.index)
             is_nonbull = pd.Series(False, index=df.index)
         break_mid = ((close.shift(1) >= middle.shift(1))
                      & (close < middle))
         adx_falling = adx < adx.shift(1)
         dif_falling = dif < dif.shift(1)
+        macd_red_bar_up = (bar > 0) & (bar > bar.shift(1))
         sell_boll1_base = is_bull & break_mid & adx_falling
         sell_boll1 = (_sell_conditions(
-                          sell_boll1_base, whitelist=[], blacklist=[])
+                          sell_boll1_base, whitelist=[],
+                          blacklist=[macd_red_bar_up])
                       if _sw_enabled(SIGNAL_BOLL1_SELL)
                       else pd.Series(False, index=df.index))
         sell_boll2_base = is_nonbull & upper_pullback & dif_falling
         sell_boll2 = (_sell_conditions(
-                          sell_boll2_base, whitelist=[], blacklist=[])
+                          sell_boll2_base, whitelist=[],
+                          blacklist=[macd_red_bar_up])
                       if _sw_enabled(SIGNAL_BOLL2_SELL)
                       else pd.Series(False, index=df.index))
 
@@ -960,9 +1011,10 @@ class BOMAStrategy(Strategy):
                           and _sw_enabled(SIGNAL_MACD1_SELL))
                       else pd.Series(False, index=df.index))
 
-        sell_macd2_base = st_bear_high & death_cross
+        sell_macd2_base = death_cross
         sell_macd2 = (_sell_conditions(
-                          sell_macd2_base, whitelist=[], blacklist=[])
+                          sell_macd2_base, whitelist=[adx > 20],
+                          blacklist=[close > ma20])
                       if (_sw_enabled(SIGNAL_MACD_SELL)
                           and _sw_enabled(SIGNAL_MACD2_SELL))
                       else pd.Series(False, index=df.index))
@@ -984,8 +1036,20 @@ class BOMAStrategy(Strategy):
                     if _sw_enabled(SIGNAL_KDJ_SELL)
                     else pd.Series(False, index=df.index))
 
+        sell_sar_base = ((close.shift(2) > sar.shift(2))
+                         & (close.shift(1) <= sar.shift(1))
+                         & (close <= sar))
+        sell_sar = (_sell_conditions(
+                        sell_sar_base,
+                        whitelist=[plus_di.shift(1) > minus_di.shift(1),
+                                   close.shift(1) > ma20.shift(1)],
+                        blacklist=[])
+                    if _sw_enabled(SIGNAL_SAR_SELL)
+                    else pd.Series(False, index=df.index))
+
         sell_signal = (sell_boll1 | sell_boll2 | sell_macd1
-                       | sell_macd2 | sell_trend | sell_kdj)
+                       | sell_macd2 | sell_trend | sell_kdj | sell_sar)
+        atr_sell_mask = pd.Series(False, index=df.index, dtype=bool)
 
         # 全局卖出黑名单：任意一条命中，禁止所有卖出（含 ATR 风险退出）
         sell_block = pd.Series(False, index=df.index, dtype=bool)
@@ -1006,8 +1070,9 @@ class BOMAStrategy(Strategy):
         peak_close = None
 
         for i in range(len(df)):
-            state = (market_states.iloc[i]
-                     if market_states is not None else None)
+            stock_state = (st_states.iloc[i]
+                           if st_states is not None and len(st_states) > i
+                           else None)
             b = bool(buy_mask.iloc[i])
             sell_now = bool(sell_mask.iloc[i])
             if b and sell_now:
@@ -1027,7 +1092,7 @@ class BOMAStrategy(Strategy):
                 stop_price = update_atr_trailing_stop(
                     float(close.iloc[i]), atr.iloc[i],
                     multiplier=adjust_atr_stop_multiplier(
-                        self.atr_stop_multiplier, state))
+                        self.atr_stop_multiplier, stock_state))
             elif desired < 0 and in_pos:
                 in_pos = False
                 stop_price = None
@@ -1043,7 +1108,7 @@ class BOMAStrategy(Strategy):
                 stop_price = update_atr_trailing_stop(
                     cur_close, atr.iloc[i], stop_price,
                     multiplier=adjust_atr_stop_multiplier(
-                        self.atr_stop_multiplier, state))
+                        self.atr_stop_multiplier, stock_state))
                 atr_base = (stop_price is not None
                             and (cur_close < stop_price
                                  or max_dd > ATR_MAX_DRAWDOWN)
@@ -1053,9 +1118,24 @@ class BOMAStrategy(Strategy):
                          and _apply_condition_groups(
                              atr_base, whitelist=[], blacklist=[]))
                 if sell3 and not bool(sell_block.iloc[i]):
+                    atr_sell_mask.iloc[i] = True
                     signals.iloc[i] = self.signal_value(-1)
                     in_pos = False
                     stop_price = None
                     peak_close = None
 
+        sell_reason_masks = {
+            SIGNAL_BOLL1_SELL: sell_boll1,
+            SIGNAL_BOLL2_SELL: sell_boll2,
+            SIGNAL_MACD1_SELL: sell_macd1,
+            SIGNAL_MACD2_SELL: sell_macd2,
+            SIGNAL_ATR_SELL: atr_sell_mask,
+            SIGNAL_TREND_SELL: sell_trend,
+            SIGNAL_KDJ_SELL: sell_kdj,
+            SIGNAL_SAR_SELL: sell_sar,
+        }
+        signals.attrs['boma_sell_reason_masks'] = {
+            name: pd.Series(mask, index=df.index).fillna(False).astype(bool)
+            for name, mask in sell_reason_masks.items()
+        }
         return signals

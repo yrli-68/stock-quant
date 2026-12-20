@@ -22,7 +22,6 @@ stock-quant/
 │   └── risk.py            # 风险度量（VaR/CVaR/回撤/夏普等）
 ├── strategies/            # 策略实现层（继承 Strategy 基类）
 │   ├── boma_strategy.py   # BOMA（BOLL+MACD+DMI+KDJ）
-│   ├── sar_strategy.py    # SAR
 │   ├── quality_value_factor.py # 质价融合
 │   └── hold_strategy.py   # 买入持有（基准）
 ├── visualization/

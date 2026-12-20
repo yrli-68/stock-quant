@@ -105,6 +105,15 @@ _LOCK_FILE_PATH = os.path.join(tempfile.gettempdir(), 'stock_quant_db_write.lock
 # 写锁获取超时（秒）。若残留/挂起进程一直持有文件锁，超时后跳过本次写库，
 # 避免后续所有 -db 2 运行永久阻塞在 flock 上。
 _LOCK_TIMEOUT = 30
+_WRITE_BATCH_SIZE = 200
+
+
+def _executemany_chunked(cursor, conn, sql, rows, batch_size=None):
+    """按批次写入并提交，缩短单次事务持锁时间。"""
+    size = max(1, int(batch_size or _WRITE_BATCH_SIZE))
+    for start in range(0, len(rows), size):
+        cursor.executemany(sql, rows[start:start + size])
+        conn.commit()
 
 
 ASSET_TYPES = ('stock', 'index', 'etf', 'fund', 'bond')
@@ -327,7 +336,7 @@ def _db_write_lock():
 
 
 @contextmanager
-def get_write_connection(force: bool = False):
+def get_write_connection(force: bool = False, read_timeout: int = 20):
     """获取写数据库连接（带跨进程写锁，串行化写事务，避免死锁）
 
     Args:
@@ -342,7 +351,7 @@ def get_write_connection(force: bool = False):
         if not locked:
             yield None
             return
-        with _open_connection() as conn:
+        with _open_connection(read_timeout=read_timeout) as conn:
             yield conn
 
 
@@ -362,16 +371,17 @@ def store_trade_calendar(dates, source: str = 'kline', force: bool = True):
     if not rows:
         return
     try:
+        rows = sorted(rows, key=lambda r: str(r[0]))
         with get_write_connection(force=force) as conn:
             if conn is None:
                 return
             cursor = conn.cursor()
-            cursor.executemany(
+            _executemany_chunked(
+                cursor, conn,
                 "INSERT INTO trading_calendar (trade_date, source) VALUES (%s, %s) "
                 "ON DUPLICATE KEY UPDATE source=VALUES(source), "
                 "updated_at=CURRENT_TIMESTAMP",
                 rows)
-            conn.commit()
     except Exception as e:
         logger.warning("写入交易日历失败: %s", e)
 
@@ -560,6 +570,16 @@ def store_kline(code: str, rows: list, exchange: str = None,
         rows = filtered
         if not rows:
             return
+    rows = sorted(rows, key=lambda r: str(r[0]))
+    cal_rows = []
+    seen_dates = set()
+    for row in rows:
+        ds = str(row[0])[:10]
+        if ds not in seen_dates:
+            seen_dates.add(ds)
+            cal_rows.append((ds, 'kline'))
+    cal_rows = sorted(cal_rows, key=lambda r: r[0])
+
     last_error = None
     for attempt in range(5):
         try:
@@ -575,25 +595,25 @@ def store_kline(code: str, rows: list, exchange: str = None,
                      adjust_type)
                     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """
-                data = [(code, exchange, asset_type, *row, adjust_type) for row in rows]
-                cursor.executemany(sql, data)
-                try:
-                    cal_rows = []
-                    seen_dates = set()
-                    for row in rows:
-                        ds = str(row[0])[:10]
-                        if ds not in seen_dates:
-                            seen_dates.add(ds)
-                            cal_rows.append((ds, 'kline'))
-                    if cal_rows:
-                        cursor.executemany(
+                data = [(code, exchange, asset_type, *row, adjust_type)
+                        for row in rows]
+                data.sort(key=lambda r: (str(r[0]), str(r[1]), str(r[2]),
+                                         str(r[3]), str(r[-1])))
+                _executemany_chunked(cursor, conn, sql, data)
+                if cal_rows:
+                    try:
+                        _executemany_chunked(
+                            cursor, conn,
                             "INSERT INTO trading_calendar (trade_date, source) "
                             "VALUES (%s, %s) ON DUPLICATE KEY UPDATE "
                             "source=VALUES(source), updated_at=CURRENT_TIMESTAMP",
                             cal_rows)
-                except Exception as e:
-                    logger.debug("同步交易日历失败: %s", e)
-                conn.commit()
+                    except Exception as e:
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
+                        logger.debug("同步交易日历失败: %s", e)
                 logger.info("写入 %d 条 K 线数据: %s %s/%s",
                             len(rows), code, exchange, asset_type)
                 return
@@ -670,12 +690,13 @@ def store_indicators(code: str, df, exchange: str = None,
             cols = ['code', 'exchange', 'asset_type', 'trade_date', 'adjust_type'] + list(col_map.values())
             placeholders = ', '.join(['%s'] * len(cols))
             sql = f"REPLACE INTO daily_indicators ({', '.join(cols)}) VALUES ({placeholders})"
+            rows.sort(key=lambda r: (str(r[0]), str(r[1]), str(r[2]),
+                                     str(r[3]), str(r[4])))
             with get_write_connection() as conn:
                 if conn is None:
                     return
                 cursor = conn.cursor()
-                cursor.executemany(sql, rows)
-                conn.commit()
+                _executemany_chunked(cursor, conn, sql, rows)
                 logger.info("写入 %d 条技术指标: %s %s/%s",
                             len(rows), code, exchange, asset_type)
     except Exception as e:
@@ -723,8 +744,9 @@ def store_valuation(code: str, rows: list, exchange: str = None,
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """
             data = [(code, exchange, asset_type, *row, source) for row in rows]
-            cursor.executemany(sql, data)
-            conn.commit()
+            data.sort(key=lambda r: (str(r[0]), str(r[1]), str(r[2]),
+                                     str(r[3])))
+            _executemany_chunked(cursor, conn, sql, data)
             logger.info("写入 %d 条估值数据: %s %s/%s",
                         len(rows), code, exchange, asset_type)
     except Exception as e:
@@ -853,12 +875,12 @@ def store_financial_rows(rows: list, exchange: str = None,
                 r.get('asset_type', asset_type))
             r = dict(r, code=c, exchange=ex, asset_type=at)
             data.append(tuple(r.get(k) for k in keys))
+        data.sort(key=lambda r: tuple(str(r[i]) for i in range(5)))
         with get_write_connection() as conn:
             if conn is None:
                 return
             cursor = conn.cursor()
-            cursor.executemany(sql, data)
-            conn.commit()
+            _executemany_chunked(cursor, conn, sql, data)
             logger.info("写入 %d 条财务数据", len(rows))
     except Exception as e:
         logger.warning("写入财务数据失败: %s", e)
@@ -930,8 +952,8 @@ def store_shareholder(code: str, df, exchange: str = None,
                      prev_holder_count, holder_change_pct, avg_holding,
                      prev_avg_holding, avg_holding_change_pct)
                     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"""
-                cursor.executemany(sql, rows)
-                conn.commit()
+                rows.sort(key=lambda r: tuple(str(r[i]) for i in range(4)))
+                _executemany_chunked(cursor, conn, sql, rows)
                 logger.info("写入 %d 条股东人数: %s", len(rows), code)
     except Exception as e:
         logger.warning("写入股东人数数据失败: %s", e)
@@ -1005,8 +1027,8 @@ def store_insider_trades(code: str, df, exchange: str = None,
                      change_amount, change_text, trade_price, remaining,
                      trade_period, trade_method)
                     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"""
-                cursor.executemany(sql, rows)
-                conn.commit()
+                rows.sort(key=lambda r: tuple(str(r[i]) for i in range(4)))
+                _executemany_chunked(cursor, conn, sql, rows)
                 logger.info("写入 %d 条增减持: %s", len(rows), code)
     except Exception as e:
         logger.warning("写入增减持数据失败: %s", e)
@@ -1179,7 +1201,8 @@ def store_instrument_snapshots(rows, source: str = 'network',
                 return 0
             cursor = conn.cursor()
             _ensure_cache_tables(cursor)
-            cursor.executemany("""
+            data.sort(key=lambda r: (str(r[0]), str(r[1]), str(r[2])))
+            _executemany_chunked(cursor, conn, """
                 INSERT INTO instrument_snapshots
                     (code, exchange, asset_type, name, mktcap, pe, price, source)
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
@@ -1191,7 +1214,6 @@ def store_instrument_snapshots(rows, source: str = 'network',
                     source = VALUES(source),
                     updated_at = CURRENT_TIMESTAMP
             """, data)
-            conn.commit()
             return len(data)
     except Exception as e:
         logger.warning("写入行情快照缓存失败: %s", e)
@@ -1255,7 +1277,8 @@ def store_adjust_factors(code: str, rows, adjust_type: str = 'qfq',
                 return 0
             cursor = conn.cursor()
             _ensure_cache_tables(cursor)
-            cursor.executemany("""
+            data.sort(key=lambda r: tuple(str(r[i]) for i in range(5)))
+            _executemany_chunked(cursor, conn, """
                 INSERT INTO adjust_factors
                     (code, exchange, asset_type, adjust_type,
                      factor_date, adj_factor, source)
@@ -1265,7 +1288,6 @@ def store_adjust_factors(code: str, rows, adjust_type: str = 'qfq',
                     source = VALUES(source),
                     updated_at = CURRENT_TIMESTAMP
             """, data)
-            conn.commit()
             return len(data)
     except Exception as e:
         logger.warning("写入复权因子缓存失败: %s", e)
@@ -1327,8 +1349,8 @@ def store_dividend_events(code: str, df, exchange: str = None,
                      stock_per_share, plan_desc, record_date, cash_date,
                      announce_date)
                     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"""
-                cursor.executemany(sql, rows)
-                conn.commit()
+                rows.sort(key=lambda r: tuple(str(r[i]) for i in range(4)))
+                _executemany_chunked(cursor, conn, sql, rows)
                 logger.info("写入 %d 条除权事件: %s", len(rows), code)
     except Exception as e:
         logger.warning("写入除权事件失败: %s", e)

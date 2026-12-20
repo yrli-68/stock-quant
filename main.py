@@ -29,7 +29,7 @@ from core.data_fetcher import (DataFetcher, set_primary_source,
                                 set_market_trade_dates_override)
 from core.indicators import (add_all_indicators, classify_trend,
                              calc_rsi, calc_bollinger, calc_macd, calc_adxr,
-                             calc_atr, update_atr_trailing_stop,
+                             calc_sar, calc_atr, update_atr_trailing_stop,
                              adjust_atr_stop_multiplier)
 from core.backtest import BacktestEngine
 from core.risk import risk_report
@@ -41,7 +41,6 @@ from core.db import (check_db_connection, fetch_valuation, infer_asset_type,
                      fetch_instrument_snapshots, store_instrument_snapshots,
                      normalize_instrument)
 from core.constants import TRADING_DAYS_PER_YEAR
-from core.market_breadth import ensure_adr_sample_coverage
 from core.market_trend import (analyze_market_trend, analyze_stock_trend,
                                classify_stock_trend_series,
                                market_trend_states,
@@ -50,17 +49,15 @@ from _version import __version__
 from strategies.boma_strategy import (BOMAStrategy, SIGNAL_MACD_SELL,
                                       SIGNAL_MACD1_SELL, SIGNAL_MACD2_SELL,
                                       SIGNAL_BOLL1_SELL, SIGNAL_BOLL2_SELL,
-                                      SIGNAL_TREND_SELL, ATR_MAX_DRAWDOWN, _sw_enabled,
+                                      SIGNAL_TREND_SELL, SIGNAL_SAR_SELL, ATR_MAX_DRAWDOWN, _sw_enabled,
                                       set_condition_switches, set_signal_masks,
                                       _buy_conditions, _sell_conditions,
                                       _bollinger_values, _macd_values,
                                       _rsi14_values, _kdj_values, _kdj_j_values,
-                                      _clv_values,
                                       _apply_condition_groups,
                                       boma_signal_reason)
 from strategies.quality_value_factor import QualityValueFactorStrategy
 from strategies.hold_strategy import HoldStrategy
-from strategies.sar_strategy import SARStrategy
 from visualization.charts import ChartGenerator
 
 
@@ -123,7 +120,6 @@ warnings.filterwarnings('ignore')
 
 STRATEGY_MAP = {
     'boma': ('BOMA', BOMAStrategy),
-    'sar': ('SAR', SARStrategy),
     'quality_value': ('多因子', QualityValueFactorStrategy),
     'hold': ('持有', HoldStrategy),
 }
@@ -131,14 +127,13 @@ STRATEGY_MAP = {
 # 指数模式使用通用策略（原指数专属策略已移除）
 INDEX_STRATEGY_MAP = dict(STRATEGY_MAP)
 
-ALL_STRATEGIES = ['boma', 'sar', 'hold']
+ALL_STRATEGIES = ['boma', 'hold']
 ALL_SELECTION = list(ALL_STRATEGIES)
 ALL_INDEX_STRATEGIES = list(ALL_SELECTION)
 
 # scan 多策略汇总信号表使用的短栏名（仅用于汇总表列头，不影响其它输出）
 _SCAN_SHORT_NAMES = {
     'boma': 'BOMA',
-    'sar': 'SAR',
     'quality_value': '多因子',
     'hold': '持有',
 }
@@ -146,17 +141,15 @@ _SCAN_SHORT_NAMES = {
 # ETF/指数基金专用策略（适配低波动、趋势跟随特性）
 ETF_STRATEGY_MAP = {
     'boma': ('ETF BOMA', lambda: BOMAStrategy(boll_period=20, boll_std=2.5, macd_fast=16, macd_slow=32, macd_signal=12, name='ETF BOMA')),
-    'sar': ('ETF SAR', lambda: SARStrategy(name='ETF SAR')),
     'quality_value': ('ETF多因子', lambda: QualityValueFactorStrategy(stock_type='auto', name='ETF QualityValue')),
     'hold': ('ETF持有', lambda: HoldStrategy(name='ETF Hold')),
 }
-ALL_ETF_STRATEGIES = ['boma', 'sar', 'quality_value', 'hold']
+ALL_ETF_STRATEGIES = ['boma', 'quality_value', 'hold']
 ALL_ETF_SELECTION = list(ALL_ETF_STRATEGIES)
 
 # 策略 key 到类的映射
 _STRATEGY_CLASS_MAP = {
     'boma': BOMAStrategy,
-    'sar': SARStrategy,
     'quality_value': QualityValueFactorStrategy,
     'hold': HoldStrategy,
 }
@@ -187,7 +180,7 @@ _DOWNLOSS_DAILY_DROP_THRESHOLD = 0.05
 _DOWNLOSS_RANGE_MAX_DRAWDOWN = 0.10
 
 _ATR_STOP_ENABLED = True
-_ATR_STOP_MULTIPLIER = 2.0
+_ATR_STOP_MULTIPLIER = 2.5
 
 
 def _set_maxdrawdown(ratio):
@@ -195,7 +188,7 @@ def _set_maxdrawdown(ratio):
     try:
         _ATR_STOP_MULTIPLIER = max(0.1, float(ratio))
     except (TypeError, ValueError):
-        _ATR_STOP_MULTIPLIER = 2.0
+        _ATR_STOP_MULTIPLIER = 2.5
     _ATR_STOP_ENABLED = True
 
 
@@ -231,34 +224,6 @@ def _market_states_for_df(df):
         return None
     symbol = str(df.attrs.get('symbol') or '').strip()
     return _market_states_for_index(df, _symbol_index_code(symbol))
-
-
-def _apply_market_regime_to_signals(signals, strategy, df, market_states=None,
-                                    no_force_signals=None):
-    """将跌势规则应用到策略原始信号。
-
-    - 跌势：买入信号置 0。
-    """
-    if signals is None or len(signals) == 0:
-        return signals
-    states = market_states if market_states is not None else _market_states_for_df(df)
-    if states is None or len(states) == 0:
-        return signals
-    try:
-        aligned = states.reindex(signals.index, method='ffill')
-    except Exception:
-        return signals
-
-    down_block = (aligned == '跌势')
-    if not bool(down_block.any()):
-        return signals
-
-    out = signals.copy()
-    mask = (out > 0) & down_block
-    if mask.any():
-        out[mask] = 0.0
-    out.attrs = dict(getattr(signals, 'attrs', {}))
-    return out
 
 
 def _apply_downloss_sell_to_signals(signals, df, market_states=None):
@@ -326,7 +291,7 @@ def _generate_effective_signals(strategy, df, apply_market_regime=True,
 
     - BOMA：在策略内部同步条件组过滤与 ATR 移动止损；
     - 其余策略：直接生成信号；
-    - 最后应用大盘趋势：跌势日禁止买入。
+    - 不再按大盘趋势在买入侧统一禁止买入。
     """
     if apply_market_regime and market_states is None:
         market_states = _market_states_for_df(df)
@@ -345,10 +310,6 @@ def _generate_effective_signals(strategy, df, apply_market_regime=True,
         signals = _mask_signal_warmup(signals)
     else:
         signals = _mask_signal_warmup(strategy.generate_signals(df))
-    if (apply_market_regime
-            and not getattr(strategy, 'skip_market_regime', False)):
-        signals = _apply_market_regime_to_signals(
-            signals, strategy, df, market_states=market_states)
     signals = _apply_stock_limit(signals, df)
     if forced_buy_date:
         signals = _apply_forced_buy(signals, forced_buy_date)
@@ -1102,7 +1063,8 @@ def _run_single_analysis(df, strategy_key, capital, chart_gen, prefix='', strate
                             _t.get('entry_date'))}
                         _exit_reasons.append(
                             _onestock_signal_exit_detail(
-                                strategy_key, df, _xd, _hold))
+                                strategy_key, df, _xd, _hold,
+                                signals=signals))
                 except Exception:
                     _exit_reasons.append(str(_t.get('exit_reason') or '卖出信号'))
             _tdf = _tdf.copy()
@@ -1154,7 +1116,7 @@ def _run_single_analysis(df, strategy_key, capital, chart_gen, prefix='', strate
                     _hold = ({'entry_date': _last_buy_date}
                              if _last_buy_date is not None else {})
                     _reason = _onestock_signal_exit_detail(
-                        strategy_key, df, _idx, _hold)
+                        strategy_key, df, _idx, _hold, signals=signals)
                 except Exception:
                     _reason = _signal_reason(strategy_key, -1)
                 _side = '卖出'
@@ -1223,6 +1185,28 @@ def _previous_trading_date(date_str):
     return prev.strftime('%Y-%m-%d')
 
 
+def _is_trading_day(date_str):
+    """判断日期是否为交易日；数据库日历不可判断时回退到工作日规则。"""
+    try:
+        dt = pd.Timestamp(date_str).normalize()
+    except Exception:
+        return True
+    if dt.weekday() >= 5:
+        return False
+    try:
+        from core.db import fetch_market_trade_dates
+        end_dt = dt + timedelta(days=30)
+        rows = fetch_market_trade_dates(
+            dt.strftime('%Y-%m-%d'), end_dt.strftime('%Y-%m-%d'),
+            force=True)
+        dates = {pd.Timestamp(d).normalize() for d in rows}
+        if dates:
+            return dt in dates
+    except Exception:
+        pass
+    return True
+
+
 def _parse_dates(start, end, default_days=_DEFAULT_PERIOD_DAYS,
                  duration_explicit=False):
     """解析日期字符串，返回 (start_date, end_date)
@@ -1232,7 +1216,7 @@ def _parse_dates(start, end, default_days=_DEFAULT_PERIOD_DAYS,
     - 指定 -st 且显式指定 -d（duration_explicit=True）且缺省 -e：
       结束日期 = 开始日期 + default_days 天。
     - 指定 -st 但未显式指定 -d 且缺省 -e：结束日期默认为今天。
-    - 若结束日期为今天且当前时间早于 09:30，自动改为上一交易日。
+    - 若结束日期为今天且当前时间早于 09:30 或今天为非交易日，自动改为上一交易日。
     对 start/end 做格式校验并统一为 YYYY-MM-DD，非法时抛出明确错误。
     start/end 输入格式为 YYYYMMDD（如 20240815）。
     """
@@ -1262,18 +1246,20 @@ def _parse_dates(start, end, default_days=_DEFAULT_PERIOD_DAYS,
         end_dt = datetime.strptime(end_date, '%Y-%m-%d')
         start_date = (end_dt - timedelta(days=default_days)).strftime('%Y-%m-%d')
 
-    # 结束日为今天且尚未开盘：使用上一交易日的完整数据
+    # 结束日为今天且尚未开盘或今天非交易日：使用上一交易日的完整数据
     now = datetime.now()
     today = now.strftime('%Y-%m-%d')
-    if end_date == today and now.time() < datetime.strptime('09:30', '%H:%M').time():
+    before_open = now.time() < datetime.strptime('09:30', '%H:%M').time()
+    if end_date == today and (before_open or not _is_trading_day(today)):
         adjusted = _previous_trading_date(today)
         if adjusted != end_date:
             end_date = adjusted
             if start is None:
                 start_dt = pd.Timestamp(end_date)
                 start_date = (start_dt - timedelta(days=default_days)).strftime('%Y-%m-%d')
+            reason = '当前未到09:30' if before_open else '今天非交易日'
             click.echo(click.style(
-                f'  当前未到09:30，结束日期调整为上一交易日: {end_date}', fg='yellow'))
+                f'  {reason}，结束日期调整为上一交易日: {end_date}', fg='yellow'))
     return start_date, end_date
 
 
@@ -1448,7 +1434,7 @@ def _swbuy_option(f):
     """--swbuy：BOMA 买入信号位置开关。"""
     return click.option(
         '--swbuy', 'swbuy_mask', default=None, metavar='[MASK]',
-        help='BOMA买入信号开关，按位置：BOLL/MACD1/MACD2/ADX/TREND/KDJ；'
+        help='BOMA买入信号开关，按位置：BOLL/MACD1/MACD2/ADX/TREND/KDJ/SAR；'
              '1启用，0失能；优先于 squant.toml')(f)
 
 
@@ -1456,7 +1442,7 @@ def _swsell_option(f):
     """--swsell：BOMA 卖出信号位置开关。"""
     return click.option(
         '--swsell', 'swsell_mask', default=None, metavar='[MASK]',
-        help='BOMA卖出信号开关，按位置：BOLL1/BOLL2/MACD1/MACD2/ATR/TREND/KDJ；'
+        help='BOMA卖出信号开关，按位置：BOLL1/BOLL2/MACD1/MACD2/ATR/TREND/KDJ/SAR；'
              '1启用，0失能；优先于 squant.toml')(f)
 
 
@@ -1721,7 +1707,8 @@ def _build_signal_quality_rows(sk, symbol, df, signals):
             try:
                 hold = ({'entry_date': last_buy_date}
                         if last_buy_date is not None else {})
-                reason = _onestock_signal_exit_detail(sk, df, idx, hold)
+                reason = _onestock_signal_exit_detail(
+                    sk, df, idx, hold, signals=signals)
             except Exception:
                 reason = '策略卖出信号'
 
@@ -1988,9 +1975,11 @@ def _mask_signal_warmup(signals):
     """
     if signals is None or len(signals) == 0:
         return signals
+    attrs = dict(getattr(signals, 'attrs', {}) or {})
     signals = signals.copy()
     n = min(_SIGNAL_WARMUP_DAYS, len(signals))
     signals.iloc[:n] = 0
+    signals.attrs.update(attrs)
     return signals
 
 
@@ -2231,6 +2220,22 @@ def _sleep_until(plan_time):
     time.sleep(wait_seconds)
 
 
+def _final_asset_from_result(result):
+    """从回测结果中取期末资产（权益曲线末值 = 期末现金 + 持仓市值）。"""
+    if not isinstance(result, dict):
+        return None
+    equity = result.get('equity_curve')
+    if equity is None:
+        return None
+    try:
+        if len(equity) == 0:
+            return None
+        value = float(equity.iloc[-1] if hasattr(equity, 'iloc') else equity[-1])
+        return value if pd.notna(value) else None
+    except Exception:
+        return None
+
+
 def _generate_html_report(symbol, sname, start_date, end_date, capital, is_index,
                           strategy_map, strategies_to_run, all_results, all_risks, all_charts,
                           all_signals=None, latest_close=None, latest_date=None,
@@ -2246,6 +2251,13 @@ def _generate_html_report(symbol, sname, start_date, end_date, capital, is_index
         all_signals = {}
     if signal_reasons is None:
         signal_reasons = {}
+
+    _primary_sk = (strategies_to_run[0] if strategies_to_run
+                   else next(iter(all_risks), None))
+    _final_asset = _final_asset_from_result(
+        (all_risks or {}).get(_primary_sk))
+    _final_asset_text = (f'{_final_asset:,.0f}'
+                         if _final_asset is not None else 'N/A')
 
     def _safe_pct_html(v):
         if v is None:
@@ -2362,6 +2374,7 @@ tr:nth-child(even) {{ background: #f2f2f2; }}
     <span><strong>股票:</strong> {symbol} {sname}{stock_trend_inline}</span>
     <span><strong>区间:</strong> {start_date} ~ {end_date}</span>
     <span><strong>初始资金:</strong> {capital:,.0f}</span>
+    <span><strong>期末资产:</strong> {_final_asset_text}</span>
     <span><strong>模式:</strong> {mode_label}</span>
     <span><strong>分析周期:</strong> {start_date} ~ {end_date}</span>
     <span><strong>生成时间:</strong> {report_time}</span>
@@ -2565,7 +2578,7 @@ def _img_to_b64(path):
 
 def _generate_backtest_html(symbol_label, start_date, end_date, capital, tables, charts_html='',
                             report_filename=None, source_label=None, message='',
-                            signal_quality_tables=None):
+                            signal_quality_tables=None, final_asset=None):
     """生成回测结果的 HTML 报告
 
     Args:
@@ -2626,6 +2639,7 @@ tr:nth-child(even) {{ background: #f5f6fa; }}
     <span><strong>标的:</strong> {symbol_label}</span>
     <span><strong>区间:</strong> {start_date} ~ {end_date}</span>
     <span><strong>初始资金:</strong> {capital:,.0f}</span>
+    <span><strong>期末资产:</strong> {f'{final_asset:,.0f}' if final_asset is not None else 'N/A'}</span>
     <span><strong>数据来源:</strong> {source_label or 'N/A'}</span>
     <span><strong>生成时间:</strong> {report_time}</span>
     <span><strong>备注:</strong> {_remark}</span>
@@ -2880,6 +2894,20 @@ def _generate_multi_html_report(all_stock_data, strategy, is_index, capital, rep
         report_data = [d for d in all_stock_data if not _is_all_watch(d)]
         removed_count = len(all_stock_data) - len(report_data)
 
+    _final_values = []
+    for _d in report_data:
+        _risks = _d.get('all_risks') or {}
+        _keys = _d.get('strategies_to_run') or list(_risks.keys())
+        if not _keys:
+            continue
+        _val = _final_asset_from_result(_risks.get(_keys[0]))
+        if _val is not None:
+            _final_values.append(_val)
+    _final_asset = (sum(_final_values) / len(report_data)
+                    if _final_values and report_data else None)
+    _final_asset_text = (f'{_final_asset:,.0f}'
+                         if _final_asset is not None else 'N/A')
+
     def _safe_pct(v):
         return f'{v * 100:.2f}%' if v is not None else 'N/A'
 
@@ -3032,6 +3060,7 @@ tr:nth-child(even) {{ background: #f2f2f2; }}
 <div class="info">
     <span><strong>股票数:</strong> {len(report_data)}</span>
     <span><strong>初始资金:</strong> {capital:,.0f}</span>
+    <span><strong>期末资产:</strong> {_final_asset_text}</span>
     <span><strong>模式:</strong> {mode_label}</span>
     <span><strong>分析周期:</strong> {report_data[0]['start_date'] if report_data else 'N/A'} ~ {report_data[0]['end_date'] if report_data else 'N/A'}</span>
     <span><strong>生成时间:</strong> {report_time}</span>
@@ -3574,8 +3603,8 @@ def _maxdrawdown_option(f):
     """ATR 动态止损倍数（始终启用）。"""
     return click.option(
         '--maxdrawdown', 'atr_stop_ratio',
-        type=float, default=2.0, show_default=True,
-        help='ATR 移动止损倍数：stop=max(前一日stop, close-ratio*ATR14)，默认2，始终启用')(f)
+        type=float, default=2.5, show_default=True,
+        help='ATR 移动止损倍数：stop=max(前一日stop, close-ratio*ATR14)，默认2.5，始终启用')(f)
 
 
 def _verbose_option(help_text):
@@ -3612,7 +3641,7 @@ def _limit_option(f):
 @click.option('--start', '-st', default=None, help='开始日期（默认365天前），格式: YYYYMMDD')
 @click.option('--end', '-e', default=None, help='结束日期（默认今天），格式: YYYYMMDD')
 @click.option('-b', '--buy-date', default=None, help='指定日期若未持仓则强制买入，格式: YYYYMMDD')
-@click.option('--strategy', '-g', default='boma',     help='策略选择 [boma|sar|quality_value|hold|all]，多个用逗号分隔（默认boma）')
+@click.option('--strategy', '-g', default='boma',     help='策略选择 [boma|quality_value|hold|all]，多个用逗号分隔（默认boma）')
 @click.option('--index', '-i', 'is_index', is_flag=True, default=False, help='指数分析模式（使用通用策略）')
 @click.option('--capital', '-c', default=100, type=float, help='初始资金（单位：万元，默认100万元）')
 @click.option('--output', '-o', default='./output', help='图表输出目录（默认./output）')
@@ -3768,14 +3797,6 @@ def analyze_cmd(symbol, symbol_file, hot, start, end, strategy, is_index, capita
     if buy_date and not (start_date_str <= buy_date <= end_date_str):
         raise click.ClickException(
             f'--buy-date {buy_date} 不在分析区间 {start_date_str} ~ {end_date_str} 内')
-    try:
-        _adr_info = ensure_adr_sample_coverage(end_date_str)
-        if _adr_info.get('fetched'):
-            click.echo(click.style(
-                f"  ADR10样本补齐: 新增 {_adr_info.get('fetched')} 只股票，"
-                f"重算 {_adr_info.get('recomputed', 0)} 个交易日", fg='yellow'))
-    except Exception as _e:
-        click.echo(click.style(f'  ADR10样本补齐失败: {_e}', fg='yellow'))
     _preload_trend_states(start_date_str, end_date_str)
     _market_dates = preload_market_trade_dates(
         _warmup_fetch_start(start_date_str), end_date_str) or None
@@ -5530,7 +5551,6 @@ def scan_cmd(strategy, symbol, symbol_file, top, offset, min_volume, threads, so
     指定 --changepercent 等排序选项时按对应字段排序。
     指定 --random 时按板块比例随机抽样 30*N 只。
     指定 -s / -sf 时仅分析指定的股票，不再从网络补充；多个 -s 代码合并为一个股票池，多个 -sf 文件按文件依次独立执行。
-    大盘趋势为跌势时禁止买入。
     """
     # 多个 -s 合并为一个股票池；多个 -sf 文件依次独立执行
     _input_runs = _build_symbol_runs(symbol, symbol_file)
@@ -6084,9 +6104,39 @@ def _future_dir_sign(df, date, offset=1):
         return None
 
 
-def _onestock_signal_exit_detail(sk, df, d, hold, market_state=None):
+def _boma_sell_reasons_from_signal(signals, d):
+    """从 BOMA 信号 attrs 中读取指定交易日实际触发的卖出原因。"""
+    masks = (getattr(signals, 'attrs', {}) or {}).get(
+        'boma_sell_reason_masks') or {}
+    if not masks:
+        return []
+    try:
+        ts = pd.Timestamp(d)
+    except Exception:
+        return []
+    reasons = []
+    for name, mask in masks.items():
+        try:
+            if ts in mask.index:
+                hit = bool(mask.loc[ts])
+            else:
+                prior = mask.loc[:ts]
+                hit = bool(prior.iloc[-1]) if len(prior) else False
+        except Exception:
+            hit = False
+        if hit:
+            reasons.append(boma_signal_reason(name))
+    return reasons
+
+
+def _onestock_signal_exit_detail(sk, df, d, hold, market_state=None,
+                                 signals=None):
     """推断 onestock “信号”卖出的具体触发原因。"""
     base = _strat_base(sk)
+    if base == 'boma' and signals is not None:
+        recorded = _boma_sell_reasons_from_signal(signals, d)
+        if recorded:
+            return '/'.join(recorded)
     try:
         if d not in df.index:
             return '策略卖出信号'
@@ -6162,10 +6212,16 @@ def _onestock_signal_exit_detail(sk, df, d, hold, market_state=None):
                 dif_falling = pos > 0 and dif.iloc[pos] < dif.iloc[pos - 1]
                 is_bull = st == '涨势'
                 is_nonbull = st in ('震荡', '跌势')
+                macd_red_bar_up = (pos > 0 and bar.iloc[pos] > 0
+                                   and bar.iloc[pos] > bar.iloc[pos - 1])
                 boll1 = (_sw_enabled(SIGNAL_BOLL1_SELL)
-                         and is_bull and break_mid and adx_falling)
+                         and _sell_conditions(
+                             is_bull and break_mid and adx_falling,
+                             whitelist=[], blacklist=[macd_red_bar_up]))
                 boll2 = (_sw_enabled(SIGNAL_BOLL2_SELL)
-                         and is_nonbull and upper_pullback and dif_falling)
+                         and _sell_conditions(
+                             is_nonbull and upper_pullback and dif_falling,
+                             whitelist=[], blacklist=[macd_red_bar_up]))
                 macd1_on = (_sw_enabled(SIGNAL_MACD_SELL)
                             and _sw_enabled(SIGNAL_MACD1_SELL))
                 macd2_on = (_sw_enabled(SIGNAL_MACD_SELL)
@@ -6180,8 +6236,11 @@ def _onestock_signal_exit_detail(sk, df, d, hold, market_state=None):
                     macd1_on and _sell_conditions(
                         macd1_base, whitelist=macd1_whitelist,
                         blacklist=[]))
-                sell2_macd2 = (macd2_on and st == '跌势'
-                               and death_cross)
+                macd2_base = death_cross
+                sell2_macd2 = (
+                    macd2_on and _sell_conditions(
+                        macd2_base, whitelist=[adx.iloc[pos] > 20],
+                        blacklist=[c > float(ma20.iloc[pos])]))
                 sell_trend_base = (
                     mkt_state == '跌势' and st == '跌势'
                     and pd.notna(st_prev) and st_prev != '跌势')
@@ -6193,11 +6252,11 @@ def _onestock_signal_exit_detail(sk, df, d, hold, market_state=None):
                                    rsi14.iloc[pos] < 20]))
 
                 def _atr_mult(j):
-                    st_state = (mkt_states.iloc[j]
-                                if mkt_states is not None
-                                and len(mkt_states) > j else mkt_state)
+                    stock_state = (st_states.iloc[j]
+                                   if st_states is not None
+                                   and len(st_states) > j else st)
                     return adjust_atr_stop_multiplier(
-                        _ATR_STOP_MULTIPLIER, st_state)
+                        _ATR_STOP_MULTIPLIER, stock_state)
 
                 stop_price = None
                 if epos is not None and epos <= pos:
@@ -6235,6 +6294,22 @@ def _onestock_signal_exit_detail(sk, df, d, hold, market_state=None):
                         whitelist=[kdj_d_max3 > 80 and kdj_j_max3 > 100],
                         blacklist=[c < float(middle.iloc[pos])])):
                     reasons.append(boma_signal_reason('卖出信号KDJ'))
+                sar = (pd.to_numeric(df['SAR'], errors='coerce')
+                       if 'SAR' in df.columns else calc_sar(df))
+                sell_sar_base = (pos >= 2
+                                 and close.iloc[pos - 2] > sar.iloc[pos - 2]
+                                 and close.iloc[pos - 1] <= sar.iloc[pos - 1]
+                                 and c <= sar.iloc[pos])
+                sell_sar_whitelist = [
+                    pos > 0 and pdi.iloc[pos - 1] > mdi.iloc[pos - 1],
+                    pos > 0 and close.iloc[pos - 1]
+                    > float(ma20.iloc[pos - 1]),
+                ]
+                if (_sell_conditions(
+                        sell_sar_base,
+                        whitelist=sell_sar_whitelist,
+                        blacklist=[])):
+                    reasons.append(boma_signal_reason(SIGNAL_SAR_SELL))
                 if sell3:
                     reasons.append(boma_signal_reason('卖出信号ATR'))
                 if reasons:
@@ -6243,8 +6318,6 @@ def _onestock_signal_exit_detail(sk, df, d, hold, market_state=None):
                 pass
             return 'BOMA卖出信号'
 
-        if base == 'sar':
-            return 'SAR转空'
         if base == 'hold':
             return '持有策略卖出'
         if base == 'quality_value':
@@ -6308,14 +6381,7 @@ def _onestock_signal_entry_detail(sk, df, d):
             rsi6, rsi12 = calc_rsi(df, 6), calc_rsi(df, 12)
             rsi_order = rsi6.iloc[pos] > rsi12.iloc[pos]
             ma5 = pd.to_numeric(df['MA5'], errors='coerce')
-            ma10 = pd.to_numeric(df['MA10'], errors='coerce')
             price_above_ma5 = c > float(ma5.iloc[pos])
-            clv = _clv_values(df)
-            hot_low_clv = False
-            if pos >= 3 and pd.notna(close.iloc[pos - 3]) and close.iloc[pos - 3] > 0:
-                gain3 = close.iloc[pos] / close.iloc[pos - 3] - 1
-                hot_low_clv = (gain3 > 0.15 and pd.notna(clv.iloc[pos])
-                               and clv.iloc[pos] < 0.3)
             rsi14 = _rsi14_values(df)
             kdj_k, kdj_d = _kdj_values(df)
             _lower = float(lower.iloc[pos])
@@ -6381,11 +6447,10 @@ def _onestock_signal_entry_detail(sk, df, d):
             macd1_base = golden and dif.iloc[pos] >= 0
             macd1_whitelist = [
                 adx.iloc[pos] > 20 and pdi.iloc[pos] > mdi.iloc[pos],
-                price_above_ma5,
             ]
             macd1 = _buy_conditions(
                 macd1_base, whitelist=macd1_whitelist,
-                blacklist=[adx.iloc[pos] < 20, hot_low_clv])
+                blacklist=[adx.iloc[pos] < 20, c < ma20_val])
             macd2_golden_prev = (
                 pos >= 2
                 and dif.iloc[pos - 2] <= dea.iloc[pos - 2]
@@ -6401,14 +6466,16 @@ def _onestock_signal_entry_detail(sk, df, d):
             macd2 = _buy_conditions(
                 macd2_base,
                 whitelist=[macd2_bar_up, vol_ok, macd2_di_turn],
-                blacklist=[c < float(ma10.iloc[pos]),
-                           adx.iloc[pos] < 20, hot_low_clv])
+                blacklist=[c < ma20_val,
+                           adx.iloc[pos] < 20])
             adxr = calc_adxr(df)
             cross_up = (pos > 0 and pdi.iloc[pos - 1] <= mdi.iloc[pos - 1]
                         and pdi.iloc[pos] > mdi.iloc[pos])
-            buy3 = (cross_up and adx.iloc[pos] > 25
-                    and adxr.iloc[pos] > adx.iloc[pos]
-                    and price_above_ma5)
+            buy3_base = (cross_up and adx.iloc[pos] > 25
+                         and adxr.iloc[pos] > adx.iloc[pos]
+                         and price_above_ma5)
+            buy3 = _buy_conditions(
+                buy3_base, whitelist=[], blacklist=[])
             boll_blacklist = False
             if (pos > 1 and ma20_prev is not None
                     and ma20_prev2 is not None
@@ -6443,26 +6510,47 @@ def _onestock_signal_entry_detail(sk, df, d):
                 reasons.append(boma_signal_reason('买入信号MACD2'))
             if buy3:
                 reasons.append(boma_signal_reason('买入信号ADX'))
-            trend_buy = (mkt_bull and stk_enter_bull
-                         and adxr.iloc[pos] <= adx.iloc[pos]
-                         and c < float(upper.iloc[pos])
-                         and rsi14.iloc[pos] < 80)
+            trend_buy_base = (mkt_bull and stk_enter_bull
+                              and adxr.iloc[pos] <= adx.iloc[pos]
+                              and c < float(upper.iloc[pos])
+                              and rsi14.iloc[pos] < 80)
+            trend_buy = _buy_conditions(
+                trend_buy_base, whitelist=[],
+                blacklist=[adx.iloc[pos] < 20])
             if trend_buy:
                 reasons.append(boma_signal_reason('买入信号TREND'))
             kdj_golden = (pos > 0
                           and kdj_k.iloc[pos - 1] <= kdj_d.iloc[pos - 1]
                           and kdj_k.iloc[pos] > kdj_d.iloc[pos])
-            buy_kdj_base = (stk_state == '震荡' and kdj_golden
-                            and kdj_k.iloc[pos] < 20)
-            macd_bar_up = (pos > 0 and bar.iloc[pos] > bar.iloc[pos - 1])
-            kdj_buy_blacklist = (ma5.iloc[pos] < ma20.iloc[pos]
-                                 < ma60.iloc[pos])
+            buy_kdj_base = kdj_golden
+            kdj_buy_whitelist = False
+            if pos >= 5:
+                low = pd.to_numeric(df['low'], errors='coerce')
+                kdj_buy_whitelist = (
+                    low.iloc[pos] < low.iloc[pos - 5:pos].min()
+                    and kdj_k.iloc[pos] >= kdj_k.iloc[pos - 5:pos].min()
+                    and kdj_d.iloc[pos] >= kdj_d.iloc[pos - 5:pos].min()
+                    and adx.iloc[pos] > 20)
             if (_buy_conditions(
                     buy_kdj_base,
-                    whitelist=[price_above_ma5, macd_bar_up,
-                               boll_near_lower],
-                    blacklist=[kdj_buy_blacklist])):
+                    whitelist=[kdj_buy_whitelist],
+                    blacklist=[])):
                 reasons.append(boma_signal_reason('买入信号KDJ'))
+            sar = (pd.to_numeric(df['SAR'], errors='coerce')
+                   if 'SAR' in df.columns else calc_sar(df))
+            buy_sar_base = (pos >= 2
+                            and close.iloc[pos - 2] < sar.iloc[pos - 2]
+                            and close.iloc[pos - 1] >= sar.iloc[pos - 1]
+                            and c >= sar.iloc[pos])
+            buy_sar_whitelist = [
+                pos > 0 and adx.iloc[pos - 1] > 20
+                and pdi.iloc[pos - 1] < mdi.iloc[pos - 1]
+                and close.iloc[pos - 1] < float(ma60.iloc[pos - 1]),
+            ]
+            if (_buy_conditions(
+                    buy_sar_base, whitelist=buy_sar_whitelist,
+                    blacklist=[])):
+                reasons.append(boma_signal_reason('买入信号SAR'))
             if reasons:
                 return '/'.join(reasons)
         except Exception:
@@ -6497,8 +6585,6 @@ def _run_onestock_backtest(symbols, start_date, end_date, strat_keys, strat_enha
     replace_on_buy=1（仅 N=1 生效）：已持仓且出现其它股票买入信号、当前持仓 RSI>75 时换股。
 
     random_mode=True 时，每次完全空仓（含初始）会重新随机抽取股票池。
-
-    大盘趋势为“跌势”时禁止买入。
     """
     commission, slippage = 0.0003, 0.0001
     max_positions = max(1, int(num_positions or 1))
@@ -6612,8 +6698,11 @@ def _run_onestock_backtest(symbols, start_date, end_date, strat_keys, strat_enha
             held_states = _trend_for_symbol(sym)
             held_state = (held_states.get(d) if held_states is not None
                           and len(held_states) > 0 else None)
+            held_signals = (loaded[sym][1].get(h['sk'])
+                            if sym in loaded else None)
             reason_detail = _onestock_signal_exit_detail(
-                h['sk'], df, d, h, market_state=held_state)
+                h['sk'], df, d, h, market_state=held_state,
+                signals=held_signals)
         elif detail is None:
             reason_detail = {
                 'downloss': '大盘下跌/震荡止损',
@@ -6978,7 +7067,8 @@ def _run_onestock_backtest(symbols, start_date, end_date, strat_keys, strat_enha
             report_filename=_report_filename,
             source_label=_format_sources(_sources),
             charts_html=charts_html, message=message,
-            signal_quality_tables=signal_quality_tables)
+            signal_quality_tables=signal_quality_tables,
+            final_asset=equity[-1] if equity else None)
     except Exception as e:
         click.echo(click.style(f'\n  HTML报告生成失败: {e}', fg='yellow'))
 
@@ -7011,7 +7101,7 @@ def _run_onestock_backtest(symbols, start_date, end_date, strat_keys, strat_enha
 @click.option('--symbol', '-s', default=None, help='股票代码（与 -sf 至少指定一个）；多个代码用逗号/空格分隔，合并为一个股票池')
 @click.option('--symbol-file', '-sf', default=None, help='从指定文件读取股票代码进行批量回测（空格/逗号/换行分隔）；多个文件用逗号分隔，按文件依次独立执行')
 @click.option('--random', is_flag=True, default=False, help='按 沪市主板:深市主板:创业板:科创板=6:5:5:2 比例随机抽取 100 只股票回测（忽略 -s 和 -sf），完成后将代码写入 report/random_<mmddHHMM>.txt')
-@click.option('--strategy', '-g', default='boma',     help='策略选择 [boma|sar|quality_value|hold|all]，多个用逗号分隔，all表示全部（默认boma）')
+@click.option('--strategy', '-g', default='boma',     help='策略选择 [boma|quality_value|hold|all]，多个用逗号分隔，all表示全部（默认boma）')
 @click.option('--start', '-st', default=None, help='开始日期；配合 -d 时结束日期 = 开始日期 + 天数；未指定时按 -d 自结束日期前推，格式: YYYYMMDD')
 @click.option('--end', '-e', default=None, help='结束日期（优先于 -d 推算），格式: YYYYMMDD')
 @click.option('--duration', '-d', default=365, type=click.IntRange(1, 100000), show_default=True, help='时段天数（默认365）：无 -st 时开始=结束前N天；有 -st 且无 -e 时结束=开始+N天')
@@ -7079,14 +7169,6 @@ def backtest_cmd(symbol, symbol_file, random, strategy, start, end, duration, ca
             _ctx.get_parameter_source('duration') == ParameterSource.COMMANDLINE)
         start_date, end_date = _parse_dates(
             start, end, default_days=duration, duration_explicit=duration_explicit)
-        try:
-            _adr_info = ensure_adr_sample_coverage(end_date)
-            if _adr_info.get('fetched'):
-                click.echo(click.style(
-                    f"  ADR10样本补齐: 新增 {_adr_info.get('fetched')} 只股票，"
-                    f"重算 {_adr_info.get('recomputed', 0)} 个交易日", fg='yellow'))
-        except Exception as _e:
-            click.echo(click.style(f'  ADR10样本补齐失败: {_e}', fg='yellow'))
         strat_names = [_strat_label(k) for k in strat_keys]
 
         # 随机抽样模式：忽略 -s 与 -sf，按板块比例随机抽取 100 只股票

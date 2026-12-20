@@ -668,7 +668,6 @@ class ChartGenerator:
 
     # 策略 → 指标子图类型
     STRATEGY_INDICATOR_TYPE = {
-        'sar': 'sar',
         'quality_value': 'quality_value',
     }
 
@@ -1247,14 +1246,14 @@ class ChartGenerator:
                     trend_map['中证1000'] = item
 
         fig = plt.figure(figsize=(16, 5.76), facecolor=COLOR_BG)
-        grid = fig.add_gridspec(5, 1, height_ratios=[3, 3, 0.5, 0.5, 3],
+        grid = fig.add_gridspec(5, 1, height_ratios=[3, 3, 0.5, 3, 0.5],
                                 hspace=0.0)
         ax_eq = fig.add_subplot(grid[0])
         ax_zz_k = fig.add_subplot(grid[1], sharex=ax_eq)
         ax_zz_t = fig.add_subplot(grid[2], sharex=ax_eq)
-        ax_hs_t = fig.add_subplot(grid[3], sharex=ax_eq)
-        ax_hs_k = fig.add_subplot(grid[4], sharex=ax_eq)
-        axes = [ax_eq, ax_zz_k, ax_zz_t, ax_hs_t, ax_hs_k]
+        ax_hs_k = fig.add_subplot(grid[3], sharex=ax_eq)
+        ax_hs_t = fig.add_subplot(grid[4], sharex=ax_eq)
+        axes = [ax_eq, ax_zz_k, ax_zz_t, ax_hs_k, ax_hs_t]
         for i, ax in enumerate(axes):
             ax.set_facecolor(COLOR_BG)
             ax.set_axisbelow(True)

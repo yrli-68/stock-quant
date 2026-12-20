@@ -7,7 +7,7 @@
 import re
 import logging
 
-from core.db import get_connection, set_db_mode
+from core.db import get_write_connection, set_db_mode
 
 set_db_mode(1)
 
@@ -46,7 +46,7 @@ def parse_stock_per_share(plan: str) -> float:
 def update_stock_per_share():
     """读取所有 adjust_events 记录，从 plan_desc 解析并更新 stock_per_share"""
 
-    with get_connection() as conn:
+    with get_write_connection(force=True) as conn:
         if conn is None:
             logger.error("无法连接数据库")
             return

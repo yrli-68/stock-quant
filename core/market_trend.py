@@ -11,6 +11,7 @@ import pandas as pd
 
 from core.data_fetcher import DataFetcher
 from core.indicators import add_all_indicators
+from core.market_breadth import sync_today_market_breadth
 
 logger = logging.getLogger(__name__)
 
@@ -70,7 +71,7 @@ def _fetch_adr_series(start_date, end_date):
     """按 ADR(N)=N日上涨家数之和/N日下跌家数之和 计算市场 ADR。"""
     try:
         from core.db import fetch_market_breadth_counts
-        fetch_start = (pd.Timestamp(start_date) - timedelta(days=30)).strftime('%Y-%m-%d')
+        fetch_start = (pd.Timestamp(start_date) - timedelta(days=60)).strftime('%Y-%m-%d')
         rows = fetch_market_breadth_counts(fetch_start, end_date)
         if not rows:
             return pd.Series(dtype=float)
@@ -79,6 +80,12 @@ def _fetch_adr_series(start_date, end_date):
         bdf = bdf.drop_duplicates('trade_date').set_index('trade_date').sort_index()
         adv = pd.to_numeric(bdf['advance_count'], errors='coerce')
         dec = pd.to_numeric(bdf['decline_count'], errors='coerce')
+        valid = ~((adv.fillna(0) == 0) & (dec.fillna(0) == 0))
+        bdf = bdf.loc[valid]
+        adv = adv.loc[valid]
+        dec = dec.loc[valid]
+        if bdf.empty:
+            return pd.Series(dtype=float)
         up_sum = adv.rolling(ADR_WINDOW, min_periods=ADR_WINDOW).sum()
         down_sum = dec.rolling(ADR_WINDOW, min_periods=ADR_WINDOW).sum()
         adr = up_sum / down_sum.where(down_sum > 0)
@@ -125,10 +132,20 @@ def _classify_trend_series(df, adr=None, use_adr=True):
         bull = ma_bull | dmi_bull | (adr_series > ADR_BULL_THRESHOLD)
         bear = bear | (adr_series < ADR_BEAR_THRESHOLD)
 
-    states = pd.Series('震荡', index=df.index, dtype=object)
-    states[bull] = '涨势'
-    states[bear] = '跌势'
-    return states
+    bull_arr = bull.fillna(False).astype(bool).to_numpy()
+    bear_arr = bear.fillna(False).astype(bool).to_numpy()
+    states = []
+    prev = '震荡'
+    for is_bull, is_bear in zip(bull_arr, bear_arr):
+        if is_bear and prev != '涨势':
+            state = '跌势'
+        elif is_bull and prev != '跌势':
+            state = '涨势'
+        else:
+            state = '震荡'
+        states.append(state)
+        prev = state
+    return pd.Series(states, index=df.index, dtype=object)
 
 
 def classify_market_trend_series(df, adr=None):
@@ -159,6 +176,10 @@ def market_trend_states(start_date, end_date, index_code=None):
     code = str(index_code or get_market_trend_index()).strip() or DEFAULT_INDEX_CODE
     start_dt = pd.Timestamp(start_date)
     end_dt = pd.Timestamp(end_date)
+    try:
+        sync_today_market_breadth(end_date)
+    except Exception as exc:
+        logger.warning("同步当日市场广度失败: %s", exc)
     fetch_start = (start_dt - timedelta(days=365)).strftime('%Y-%m-%d')
     try:
         fetcher = DataFetcher()
@@ -312,6 +333,10 @@ def analyze_market_trend(end_date=None, index_code=None):
     """获取指定指数近期日线并分析趋势，返回结果字典。"""
     if not end_date:
         end_date = datetime.now().strftime('%Y-%m-%d')
+    try:
+        sync_today_market_breadth(end_date)
+    except Exception as exc:
+        logger.warning("同步当日市场广度失败: %s", exc)
     code = str(index_code or get_market_trend_index()).strip() or DEFAULT_INDEX_CODE
     index_name = get_index_name(code)
     end_dt = pd.Timestamp(end_date)

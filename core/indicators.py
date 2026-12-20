@@ -236,21 +236,21 @@ def calc_atr(df, period=14):
     return tr.ewm(span=period, adjust=False).mean()
 
 
-def adjust_atr_stop_multiplier(multiplier, market_state):
-    """按大盘趋势调整 ATR 止损倍数：涨势+20%，跌势-20%。"""
+def adjust_atr_stop_multiplier(multiplier, trend_state):
+    """按个股趋势调整 ATR 止损倍数：涨势×1.1，跌势×0.9。"""
     try:
         base = float(multiplier)
     except (TypeError, ValueError):
-        base = 2.0
-    state = str(market_state or '')
+        base = 2.5
+    state = str(trend_state or '')
     if state == '涨势':
-        return base * 1.2
+        return base * 1.1
     if state == '跌势':
-        return base * 0.8
+        return base * 0.9
     return base
 
 
-def update_atr_trailing_stop(close, atr, prev_stop=None, multiplier=2.0):
+def update_atr_trailing_stop(close, atr, prev_stop=None, multiplier=2.5):
     """ATR 动态止损价：max(前一日止损价, close - multiplier * ATR)。"""
     try:
         c = float(close)
