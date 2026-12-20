@@ -302,7 +302,7 @@ back_<股票池>_<开始yymmdd>_<结束yymmdd>_<选项信息>_<收益率>_<创�
 | B3 | 买入信号MACD2 | `MACD[1]金叉` AND `DIF[1]<0`；白名单（需满足≥2/3）：`BAR>BAR[1]>BAR[2]`、`成交量>5日均量`、`ADX14>20 AND -DI下行 AND +DI上行`；黑名单：`close<MA20`、`ADX14<20` |
 | B4 | 买入信号ADX | `ADX14>25` AND `+DI上穿-DI` AND `ADXR>ADX` AND `close>MA5` |
 | B5 | 买入信号TREND | `个股趋势进入涨势` AND (`大盘趋势=涨势` AND `ADXR<=ADX` AND `close<BOLL上轨` AND `RSI14<80`)；黑名单1：`ADX14<20` |
-| B6 | 买入信号KDJ | `KDJ金叉`；白名单：`5日最低价创新低 AND K/D不创新低 AND ADX>20` |
+| B6 | 买入信号KDJ | `KDJ金叉`；白名单（需满足≥1项）：`K<20 AND 最低价创20个交易日新低 AND K不创新低` / `近3日K最大值>60 AND 40<K<60 AND (ADX>20 AND +DI>=-DI AND +DI>+DI[1])` |
 | B7 | 买入信号SAR | `close[2]<SAR[2]` AND `close[1]>=SAR[1]` AND `close>=SAR`；白名单：`ADX14[1]>20 AND +DI[1]<-DI[1] AND close[1]<MA60[1]` |
 | — | 买入 `1` | 买入信号BOLL OR 买入信号MACD1 OR 买入信号MACD2 OR 买入信号ADX OR 买入信号TREND OR 买入信号KDJ OR 买入信号SAR |
 | S1 | 卖出信号BOLL1 | `个股趋势=涨势` AND `跌破布林中轨` AND `ADX回落`；黑名单：`MACD红柱增加` |
@@ -311,7 +311,7 @@ back_<股票池>_<开始yymmdd>_<结束yymmdd>_<选项信息>_<收益率>_<创�
 | S4 | 卖出信号MACD2 | `MACD死叉`；白名单：`ADX14>20`；黑名单：`close>MA20` |
 | S5 | 卖出信号ATR | (`close < 移动止损价` OR `最大回撤>20%`) AND `close > BOLL下轨` |
 | S6 | 卖出信号TREND | `个股趋势进入跌势` AND `大盘趋势=跌势`；黑名单：`close<BOLL下轨`、`RSI14<20` |
-| S7 | 卖出信号KDJ | `KDJ死叉`；白名单：`KDJ_D近3日最大值>80 AND KDJ_J近3日最大值>100`；黑名单：`close<BOLL_MIDDLE` |
+| S7 | 卖出信号KDJ | `KDJ死叉`；白名单：`K>80 AND 最高价创20个交易日新高 AND K不创新高` |
 | S8 | 卖出信号SAR | `close[2]>SAR[2]` AND `close[1]<=SAR[1]` AND `close<=SAR`；白名单（需满足≥1/2）：`+DI[1]>-DI[1]`、`close.shift(1)>MA20.shift(1)` |
 | — | 卖出 `-1` | 卖出信号BOLL1 OR 卖出信号BOLL2 OR 卖出信号MACD1 OR 卖出信号MACD2 OR 卖出信号ATR OR 卖出信号TREND OR 卖出信号KDJ OR 卖出信号SAR |
 | — | 观望 `0` | 其余 |
@@ -355,7 +355,7 @@ BOMA 的买入/卖出条件按交易日独立计算，不依赖当前是否持�
 - **白名单**：增强确认条件，需满足至少一半（向上取整）的条件；为空表示不额外限制；
 - **黑名单**：排除条件，任意一个满足即阻止该信号；为空表示不排除。
 
-当前买入信号BOLL 已配置 4 项白名单（需满足≥2项）和黑名单；买入信号MACD1 已配置 1 项白名单和 2 项黑名单；买入信号MACD2 已配置 3 项白名单和黑名单；买入信号TREND 已配置黑名单 `ADX14<20`；卖出信号BOLL1/BOLL2 已配置黑名单 `MACD红柱增加`；卖出信号MACD1 已配置 3 项白名单（需满足≥2项）；卖出信号MACD2 已配置 1 项白名单 `ADX14>20` 和黑名单 `close>MA20`；买入信号KDJ 已配置 1 项白名单 `5日最低价创新低 AND K/D不创新低 AND ADX>20`；卖出信号KDJ 已配置白名单 `KDJ_D近3日最大值>80 AND KDJ_J近3日最大值>100`，黑名单 `close<BOLL_MIDDLE`；其余信号的白名单和黑名单均为空。
+当前买入信号BOLL 已配置 4 项白名单（需满足≥2项）和黑名单；买入信号MACD1 已配置 1 项白名单和 2 项黑名单；买入信号MACD2 已配置 3 项白名单和黑名单；买入信号TREND 已配置黑名单 `ADX14<20`；卖出信号BOLL1/BOLL2 已配置黑名单 `MACD红柱增加`；卖出信号MACD1 已配置 3 项白名单（需满足≥2项）；卖出信号MACD2 已配置 1 项白名单 `ADX14>20` 和黑名单 `close>MA20`；买入信号KDJ 基础条件 `KDJ金叉`，已配置 2 项白名单（需满足≥1项）：`K<20 AND 最低价创20个交易日新低 AND K不创新低` / `近3日K最大值>60 AND 40<K<60 AND (ADX>20 AND +DI>=-DI AND +DI>+DI[1])`；卖出信号KDJ 已配置白名单 `K>80 AND 最高价创20个交易日新高 AND K不创新高`；其余信号的白名单和黑名单均为空。
 
 BOMA 不再使用趋势覆盖规则；大盘跌势由全局买入黑名单阻止，个股趋势不再单独屏蔽买入或卖出。
 

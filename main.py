@@ -1016,6 +1016,51 @@ def _apply_forced_buy(signals, buy_date):
     return signals
 
 
+def _boma_chart_reason_labels(signals):
+    """返回 BOMA 买入/卖出信号日期对应的原因编号映射。"""
+    attrs = getattr(signals, 'attrs', {}) or {}
+    result = {'buy': {}, 'sell': {}}
+    for attr_name, side in (
+            ('boma_buy_reason_masks', 'buy'),
+            ('boma_sell_reason_masks', 'sell')):
+        masks = attrs.get(attr_name) or {}
+        for name, mask in masks.items():
+            code = boma_signal_reason(name).split('：', 1)[0]
+            if not code:
+                continue
+            try:
+                idxs = mask.index[mask.fillna(False).astype(bool)]
+            except Exception:
+                continue
+            for idx in idxs:
+                try:
+                    val = float(signals.loc[idx])
+                except Exception:
+                    continue
+                if side == 'buy' and val <= 0:
+                    continue
+                if side == 'sell' and val >= 0:
+                    continue
+                key = pd.Timestamp(idx)
+                bucket = result[side].setdefault(key, [])
+                if code not in bucket:
+                    bucket.append(code)
+    return ({k: '/'.join(v) for k, v in result['buy'].items()},
+            {k: '/'.join(v) for k, v in result['sell'].items()})
+
+
+def _merge_reason_labels(target, source):
+    for key, label in (source or {}).items():
+        if key not in target:
+            target[key] = label
+            continue
+        parts = []
+        for part in str(target[key]).split('/') + str(label).split('/'):
+            if part and part not in parts:
+                parts.append(part)
+        target[key] = '/'.join(parts)
+
+
 def _run_single_analysis(df, strategy_key, capital, chart_gen, prefix='', strategy_map=None, enhance=0, buy_date=None):
     """运行单个策略的完整分析流程（图表在外部统一生成）"""
     if strategy_map is None:
@@ -4036,10 +4081,13 @@ def _analyze_single(raw_symbol, start, end, strategy, is_index, capital, output,
                         sk_chart_gen = ChartGenerator(output_dir=chart_gen.output_dir, prefix=f'{symbol}_{sk}', date_tag=date_tag)
                         strategy_name = _strat_label(sk, strategy_map)
                         equity_curve = all_risks[sk].get('equity_curve') if all_risks.get(sk) else None
+                        buy_labels, sell_labels = _boma_chart_reason_labels(signals)
                         signal_path = sk_chart_gen.plot_signal_composite(
                             df, signals, strategy_key=sk,
                             title=f'{strategy_name}-回测效果 ({symbol} {stock_name}){stock_trend_suffix}'.replace('  ', ' '),
                             equity_curve=equity_curve,
+                            buy_reason_labels=buy_labels,
+                            sell_reason_labels=sell_labels,
                         )
                         all_charts[sk]['signals'] = signal_path
                     except Exception:
@@ -4059,10 +4107,19 @@ def _analyze_single(raw_symbol, start, end, strategy, is_index, capital, output,
                     })
                 if strategies_data:
                     try:
+                        multi_buy_labels = {}
+                        multi_sell_labels = {}
+                        for sk in strategies_to_run:
+                            _buy_labels, _sell_labels = _boma_chart_reason_labels(
+                                all_signals.get(sk))
+                            _merge_reason_labels(multi_buy_labels, _buy_labels)
+                            _merge_reason_labels(multi_sell_labels, _sell_labels)
                         multi_chart_gen = ChartGenerator(output_dir=chart_gen.output_dir, prefix=f'{symbol}_multi', date_tag=date_tag)
                         multi_path = multi_chart_gen.plot_multi_strategy_composite(
                             df, strategies_data,
                             title=f'多策略回测效果 ({symbol} {stock_name}){stock_trend_suffix}'.replace('  ', ' '),
+                            buy_reason_labels=multi_buy_labels,
+                            sell_reason_labels=multi_sell_labels,
                         )
                         for sk in strategies_to_run:
                             all_charts[sk]['signals'] = multi_path
@@ -6285,14 +6342,20 @@ def _onestock_signal_exit_detail(sk, df, d, hold, market_state=None,
                 kdj_death = (pos > 0
                              and kdj_k.iloc[pos - 1] >= kdj_d.iloc[pos - 1]
                              and kdj_k.iloc[pos] < kdj_d.iloc[pos])
-                kdj_d_max3 = kdj_d.iloc[max(0, pos - 2):pos + 1].max()
-                kdj_j = _kdj_j_values(df)
-                kdj_j_max3 = kdj_j.iloc[max(0, pos - 2):pos + 1].max()
                 sell_kdj_base = kdj_death
+                sell_kdj_whitelist = False
+                if pos >= 20:
+                    high = pd.to_numeric(df['high'], errors='coerce')
+                    sell_kdj_whitelist = (
+                        kdj_k.iloc[pos] > 80
+                        and high.iloc[pos]
+                        > high.iloc[pos - 20:pos].max()
+                        and kdj_k.iloc[pos]
+                        <= kdj_k.iloc[pos - 20:pos].max())
                 if (_sell_conditions(
                         sell_kdj_base,
-                        whitelist=[kdj_d_max3 > 80 and kdj_j_max3 > 100],
-                        blacklist=[c < float(middle.iloc[pos])])):
+                        whitelist=[sell_kdj_whitelist],
+                        blacklist=[])):
                     reasons.append(boma_signal_reason('卖出信号KDJ'))
                 sar = (pd.to_numeric(df['SAR'], errors='coerce')
                        if 'SAR' in df.columns else calc_sar(df))
@@ -6524,16 +6587,25 @@ def _onestock_signal_entry_detail(sk, df, d):
                           and kdj_k.iloc[pos] > kdj_d.iloc[pos])
             buy_kdj_base = kdj_golden
             kdj_buy_whitelist = False
-            if pos >= 5:
+            if pos >= 20:
                 low = pd.to_numeric(df['low'], errors='coerce')
                 kdj_buy_whitelist = (
-                    low.iloc[pos] < low.iloc[pos - 5:pos].min()
-                    and kdj_k.iloc[pos] >= kdj_k.iloc[pos - 5:pos].min()
-                    and kdj_d.iloc[pos] >= kdj_d.iloc[pos - 5:pos].min()
-                    and adx.iloc[pos] > 20)
+                    kdj_k.iloc[pos] < 20
+                    and low.iloc[pos] < low.iloc[pos - 20:pos].min()
+                    and kdj_k.iloc[pos]
+                    >= kdj_k.iloc[pos - 20:pos].min())
+            kdj_buy_whitelist2 = False
+            if pos >= 2:
+                kdj_buy_whitelist2 = (
+                    kdj_k.iloc[pos - 2:pos + 1].max() > 60
+                    and 40 < kdj_k.iloc[pos] < 60
+                    and adx.iloc[pos] > 20
+                    and pdi.iloc[pos] >= mdi.iloc[pos]
+                    and pdi.iloc[pos] > pdi.iloc[pos - 1])
             if (_buy_conditions(
                     buy_kdj_base,
-                    whitelist=[kdj_buy_whitelist],
+                    whitelist=[kdj_buy_whitelist,
+                               kdj_buy_whitelist2],
                     blacklist=[])):
                 reasons.append(boma_signal_reason('买入信号KDJ'))
             sar = (pd.to_numeric(df['SAR'], errors='coerce')

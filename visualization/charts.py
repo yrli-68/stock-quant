@@ -687,6 +687,54 @@ class ChartGenerator:
         m = _re.match(r'^(.*?)(\d+)$', key)
         return m.group(1) if m else key
 
+    def _annotate_signal_reasons(self, ax, df, buy_reason_labels=None,
+                                 sell_reason_labels=None):
+        """在买入三角下方/卖出三角上方标注信号原因编号。"""
+        if not buy_reason_labels and not sell_reason_labels:
+            return
+        low_col = 'Low' if 'Low' in df.columns else 'low'
+        high_col = 'High' if 'High' in df.columns else 'high'
+        if low_col not in df.columns or high_col not in df.columns:
+            return
+        low = pd.to_numeric(df[low_col], errors='coerce')
+        high = pd.to_numeric(df[high_col], errors='coerce')
+        pos_map = {pd.Timestamp(ts).normalize(): i
+                   for i, ts in enumerate(df.index)}
+
+        def _draw(labels, is_buy):
+            for date_key, label in (labels or {}).items():
+                text = str(label or '').strip()
+                if not text:
+                    continue
+                try:
+                    pos = pos_map.get(pd.Timestamp(date_key).normalize())
+                except Exception:
+                    continue
+                if pos is None:
+                    continue
+                y_val = float(low.iloc[pos] if is_buy else high.iloc[pos])
+                if not np.isfinite(y_val):
+                    continue
+                if is_buy:
+                    xy = (pos, y_val * 0.995)
+                    offset = (0, -16)
+                    va = 'top'
+                    color = COLOR_UP
+                else:
+                    xy = (pos, y_val * 1.005)
+                    offset = (0, 16)
+                    va = 'bottom'
+                    color = COLOR_DOWN
+                ax.annotate(
+                    text, xy=xy, xytext=offset, textcoords='offset points',
+                    ha='center', va=va, fontsize=8, color=color,
+                    fontproperties=FP_REGULAR, zorder=10, clip_on=False,
+                    bbox=dict(boxstyle='round,pad=0.15', fc='white',
+                              ec='none', alpha=0.75))
+
+        _draw(buy_reason_labels, True)
+        _draw(sell_reason_labels, False)
+
     def _price_signal_addplots(self, df, buy_mask, sell_mask, panel=0):
         """在主 K 线面板标注买卖点：买入三角在低点下方，卖出三角在高点上方。"""
         plots = []
@@ -1014,7 +1062,7 @@ class ChartGenerator:
             pass
 
     @_synchronized_plot
-    def plot_signal_composite(self, df, signals, strategy_key='', title='买卖信号', save_path=None, equity_curve=None):
+    def plot_signal_composite(self, df, signals, strategy_key='', title='买卖信号', save_path=None, equity_curve=None, buy_reason_labels=None, sell_reason_labels=None):
         """
         K线主图（含 MA 曲线图例、买卖点标注）+ 策略指标子图；权益曲线叠加在K线主图上方（不含成交量/ADL）
 
@@ -1114,6 +1162,9 @@ class ChartGenerator:
 
         if eq_series is not None:
             self._apply_price_equity_split(axes, df, [eq_series])
+        self._annotate_signal_reasons(
+            axes[0], df, buy_reason_labels=buy_reason_labels,
+            sell_reason_labels=sell_reason_labels)
 
         # 标题
         # fig.text(0.5, 0.015, title, ha='center', va='top', fontsize=12, color=COLOR_DARK)
@@ -1452,7 +1503,7 @@ class ChartGenerator:
         return save_path
 
     @_synchronized_plot
-    def plot_multi_strategy_composite(self, df, strategies_data, title='多策略信号图表', save_path=None):
+    def plot_multi_strategy_composite(self, df, strategies_data, title='多策略信号图表', save_path=None, buy_reason_labels=None, sell_reason_labels=None):
         """
         多策略综合图表：一个K线图，含各策略指标子图 + 主图上方权益曲线
 
@@ -1580,6 +1631,9 @@ class ChartGenerator:
 
         if eq_series_list:
             self._apply_price_equity_split(axes, df, eq_series_list)
+        self._annotate_signal_reasons(
+            axes[0], df, buy_reason_labels=buy_reason_labels,
+            sell_reason_labels=sell_reason_labels)
 
         fig.suptitle(" \n"+title, y=0.97, fontsize=13, fontproperties=FP_BOLD)
 
