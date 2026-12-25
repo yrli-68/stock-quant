@@ -113,20 +113,19 @@ def _classify_trend_series(df, adr=None, use_adr=True):
             adr = _fetch_adr_series(df.index[0], df.index[-1])
         adr_series = _align_adr(adr, df.index)
 
-    ma5 = pd.to_numeric(df.get('MA5'), errors='coerce') if 'MA5' in df.columns else None
     ma20 = pd.to_numeric(df.get('MA20'), errors='coerce') if 'MA20' in df.columns else None
     ma60 = pd.to_numeric(df.get('MA60'), errors='coerce') if 'MA60' in df.columns else None
     adx = pd.to_numeric(df.get('ADX14'), errors='coerce') if 'ADX14' in df.columns else None
     plus_di = pd.to_numeric(df.get('PLUS_DI'), errors='coerce') if 'PLUS_DI' in df.columns else None
     minus_di = pd.to_numeric(df.get('MINUS_DI'), errors='coerce') if 'MINUS_DI' in df.columns else None
     close = pd.to_numeric(df.get('close'), errors='coerce') if 'close' in df.columns else None
-    if any(v is None for v in (ma5, ma20, ma60, adx, plus_di, minus_di, close)):
+    if any(v is None for v in (ma20, ma60, adx, plus_di, minus_di, close)):
         return pd.Series('震荡', index=df.index, dtype=object)
 
-    ma_bull = ((close > ma5) & (ma5 > ma20) & (ma20 > ma60))
+    ma_bull = (close > ma20) & (ma20 > ma60)
     dmi_bull = ((adx >= ADX_TREND_THRESHOLD) & (plus_di > minus_di))
     bull = ma_bull | dmi_bull
-    bear = (((close < ma5) & (ma5 < ma20) & (ma20 < ma60))
+    bear = (((close < ma20) & (ma20 < ma60))
             | ((adx >= ADX_TREND_THRESHOLD) & (plus_di < minus_di)))
     if adr_series is not None:
         bull = ma_bull | dmi_bull | (adr_series > ADR_BULL_THRESHOLD)
@@ -210,25 +209,25 @@ def format_market_trend_reason(trend):
     close_val = trend.get('close')
     adx, pdi, mdi = trend.get('adx'), trend.get('plus_di'), trend.get('minus_di')
     adr = trend.get('adr')
-    ma_up = (close_val is not None and ma5 is not None
-             and ma20 is not None and ma60 is not None
-             and close_val > ma5 > ma20 > ma60)
-    ma_down = (close_val is not None and ma5 is not None
-               and ma20 is not None and ma60 is not None
-               and close_val < ma5 < ma20 < ma60)
+    ma_up = (close_val is not None and ma20 is not None
+             and ma60 is not None
+             and close_val > ma20 > ma60)
+    ma_down = (close_val is not None and ma20 is not None
+               and ma60 is not None
+               and close_val < ma20 < ma60)
     dmi_up = adx is not None and pdi is not None and mdi is not None and adx >= 25 and pdi > mdi
     dmi_down = adx is not None and pdi is not None and mdi is not None and adx >= 25 and pdi < mdi
     adr_up = adr is not None and adr > ADR_BULL_THRESHOLD
     adr_down = adr is not None and adr < ADR_BEAR_THRESHOLD
     up_parts, down_parts = [], []
     if ma_up:
-        up_parts.append('close>MA5>MA20>MA60')
+        up_parts.append('close>MA20>MA60')
     if dmi_up:
         up_parts.append('ADX>=25且+DI>-DI')
     if adr_up:
         up_parts.append('ADR10>1.3')
     if ma_down:
-        down_parts.append('close<MA5<MA20<MA60')
+        down_parts.append('close<MA20<MA60')
     if dmi_down:
         down_parts.append('ADX>=25且+DI<-DI')
     if adr_down:
@@ -261,7 +260,7 @@ def analyze_stock_trend(df, end_date=None):
 
     与大盘趋势的区别：
       - 不使用 ADR(涨跌家数) 条件；
-      - 数据源为传入的个股日线 DataFrame（需含 MA5/MA60/ADX14/RSI14 等指标，
+      - 数据源为传入的个股日线 DataFrame（需含 MA20/MA60、ADX14、RSI14 等指标，
         缺失时自动调用 add_all_indicators）。
     """
     if df is None or len(df) == 0:
@@ -277,7 +276,7 @@ def analyze_stock_trend(df, end_date=None):
         return {'state': '震荡', 'date': end_date, 'error': '个股数据为空'}
 
     try:
-        need = {'MA5', 'MA20', 'MA60', 'ADX14', 'PLUS_DI', 'MINUS_DI',
+        need = {'MA20', 'MA60', 'ADX14', 'PLUS_DI', 'MINUS_DI',
                 'MACD_DIF', 'RSI14'}
         if not need.issubset(set(d.columns)):
             d = add_all_indicators(d)

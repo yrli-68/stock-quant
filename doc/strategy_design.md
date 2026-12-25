@@ -167,8 +167,8 @@ analyze 最新信号表后会附备注 `综合打分排位：DMI|MACD|OBV|BIAS| 
 
 | 状态 | 条件 |
 |------|------|
-| `涨势` | ((`close>MA5>MA20>MA60`) OR (`ADX14>=25` AND `+DI>-DI`) OR `ADR10>1.3`) AND 前一日非跌势 |
-| `跌势` | ((`close<MA5<MA20<MA60`) OR (`ADX14>=25` AND `+DI<-DI`) OR `ADR10<0.7`) AND 前一日非涨势 |
+| `涨势` | ((`close>MA20>MA60`) OR (`ADX14>=25` AND `+DI>-DI`) OR `ADR10>1.3`) AND 前一日非跌势 |
+| `跌势` | ((`close<MA20<MA60`) OR (`ADX14>=25` AND `+DI<-DI`) OR `ADR10<0.7`) AND 前一日非涨势 |
 | `震荡` | 非涨势、非跌势 |
 
 其中：
@@ -225,10 +225,10 @@ analyze 最新信号表后会附备注 `综合打分排位：DMI|MACD|OBV|BIAS| 
 #### 个股趋势（analyze）
 
 - 函数：`core.market_trend.analyze_stock_trend(df, end_date=None)`、`classify_stock_trend_series(df)`。
-- 数据源：传入的个股日线 DataFrame（需含 MA5/MA20/MA60、ADX14、RSI14 等；缺失时自动补算指标）。
+- 数据源：传入的个股日线 DataFrame（需含 MA20/MA60、ADX14、RSI14 等；缺失时自动补算指标）。
 - 规则：与大盘趋势相同，但**不使用 ADR**；因此：
-  - `涨势`：`((close>MA5>MA20>MA60) OR (ADX14>=25 AND +DI>-DI)) AND 前一日非跌势`；
-  - `跌势`：`((close<MA5<MA20<MA60) OR (ADX14>=25 AND +DI<-DI)) AND 前一日非涨势`；
+  - `涨势`：`((close>MA20>MA60) OR (ADX14>=25 AND +DI>-DI)) AND 前一日非跌势`；
+  - `跌势`：`((close<MA20<MA60) OR (ADX14>=25 AND +DI<-DI)) AND 前一日非涨势`；
   - 其余为 `震荡`。
 - 展示：HTML 汇总报告的“最新信号表”增加 `个股趋势` 栏；单只股票 HTML 报告头部也会显示。
 
@@ -247,7 +247,7 @@ analyze 最新信号表后会附备注 `综合打分排位：DMI|MACD|OBV|BIAS| 
 | `--switch s1s2s3s4s5s6` | analyze / scan / backtest / compare | 条件组开关：买白/买黑/卖白/卖黑/全局买黑/全局卖黑；1启用，0停用 | 默认 `111111` |
 | `--verbose [N]` | analyze / scan / backtest | N=0 关闭详细输出，N=1 开启；analyze/backtest 的 HTML 增加信号质量表 | 默认 `1` |
 | `--swbuy MASK` | analyze / scan / backtest / compare | BOMA 买入信号位置开关，顺序：BOLL、MACD1、MACD2、ADX、TREND、KDJ、SAR；1启用、0失能 | 默认读取 `[tool.stock-quant.boma]`；优先于配置；超出信号数的位忽略 |
-| `--swsell MASK` | analyze / scan / backtest / compare | BOMA 卖出信号位置开关，顺序：BOLL1、BOLL2、MACD1、MACD2、ATR、TREND、KDJ、SAR；1启用、0失能 | 默认读取 `[tool.stock-quant.boma]`；优先于配置；超出信号数的位忽略 |
+| `--swsell MASK` | analyze / scan / backtest / compare | BOMA 卖出信号位置开关，顺序：BOLL1、BOLL2、MACD1、MACD2、TREND、ATR、KDJ、SAR；1启用、0失能 | 默认读取 `[tool.stock-quant.boma]`；优先于配置；超出信号数的位忽略 |
 | `-n, --num-positions` | backtest | 同时持有的最大股票数 N | 默认 `1` |
 | `--fixcapital` | backtest | 每笔买入金额固定为 `初始资金/N`；现金不足仍买入，现金可为负 | 默认关闭 |
 | `-c, --capital` | analyze / scan / backtest / compare | 初始资金（万元） | 默认 `100` |
@@ -293,7 +293,7 @@ back_<股票池>_<开始yymmdd>_<结束yymmdd>_<选项信息>_<收益率>_<创�
 
 **定位：** BOLL、MACD、KDJ等 与 DMI 条件组合策略。
 
-**信号编号：** `B1` 买入信号BOLL、`B2` 买入信号MACD1、`B3` 买入信号MACD2、`B4` 买入信号ADX、`B5` 买入信号TREND、`B6` 买入信号KDJ、`B7` 买入信号SAR；`S1` 卖出信号BOLL1、`S2` 卖出信号BOLL2、`S3` 卖出信号MACD1、`S4` 卖出信号MACD2、`S5` 卖出信号ATR、`S6` 卖出信号TREND、`S7` 卖出信号KDJ、`S8` 卖出信号SAR。屏幕与报告的信号原因会显示为 `B1：买入信号BOLL` / `S1：卖出信号BOLL1` 形式。
+**信号编号：** `B1` 买入信号BOLL、`B2` 买入信号MACD1、`B3` 买入信号MACD2、`B4` 买入信号ADX、`B5` 买入信号TREND、`B6` 买入信号KDJ、`B7` 买入信号SAR；`S1` 卖出信号BOLL1、`S2` 卖出信号BOLL2、`S3` 卖出信号MACD1、`S4` 卖出信号MACD2、`S5` 卖出信号TREND、`S6` 卖出信号ATR、`S7` 卖出信号KDJ、`S8` 卖出信号SAR。屏幕与报告的信号原因会显示为 `B1：买入信号BOLL` / `S1：卖出信号BOLL1` 形式。
 
 | 编号 | 信号 | 条件 |
 |:---:|---:|---|
@@ -305,14 +305,14 @@ back_<股票池>_<开始yymmdd>_<结束yymmdd>_<选项信息>_<收益率>_<创�
 | B6 | 买入信号KDJ | `KDJ金叉`；白名单（需满足≥1项）：`K<20 AND 最低价创20个交易日新低 AND K不创新低` / `近3日K最大值>60 AND 40<K<60 AND (ADX>20 AND +DI>=-DI AND +DI>+DI[1])` |
 | B7 | 买入信号SAR | `close[2]<SAR[2]` AND `close[1]>=SAR[1]` AND `close>=SAR`；白名单：`ADX14[1]>20 AND +DI[1]<-DI[1] AND close[1]<MA60[1]` |
 | — | 买入 `1` | 买入信号BOLL OR 买入信号MACD1 OR 买入信号MACD2 OR 买入信号ADX OR 买入信号TREND OR 买入信号KDJ OR 买入信号SAR |
-| S1 | 卖出信号BOLL1 | `个股趋势=涨势` AND `跌破布林中轨` AND `ADX回落`；黑名单：`MACD红柱增加` |
+| S1 | 卖出信号BOLL1 | `跌破布林中轨`；白名单：`中轨走平或转下 AND 成交量≥1.2×VOL_MA5` |
 | S2 | 卖出信号BOLL2 | `个股非涨势` AND `BOLL上轨回落` AND `DIF斜率<0`；黑名单：`MACD红柱增加` |
-| S3 | 卖出信号MACD1 | `MACD死叉` AND `DIF<0`；白名单（需满足≥2/3）：`ADX14>20 AND +DI<-DI`、`close<MA20 AND RSI14<50`、`close<BOLL_MIDDLE` |
-| S4 | 卖出信号MACD2 | `MACD死叉`；白名单：`ADX14>20`；黑名单：`close>MA20` |
-| S5 | 卖出信号ATR | (`close < 移动止损价` OR `最大回撤>20%`) AND `close > BOLL下轨` |
-| S6 | 卖出信号TREND | `个股趋势进入跌势` AND `大盘趋势=跌势`；黑名单：`close<BOLL下轨`、`RSI14<20` |
+| S3 | 卖出信号MACD1 | `MACD死叉 AND -0.5*ATR14<DIF<0`；白名单（需满足≥2项）：`close<MA60 AND MA60近5日斜率向下` / `ADX>25 AND +DI<-DI` / `前10个交易日股价出现反弹，反弹高点未能突破MA60` / `死叉当天收盘价位于当日振幅下沿`；黑名单（任一）：`股价创近5日新低但DIF未创新低（底背离）` / `RSI<30 AND KDJ_J<0` |
+| S4 | 卖出信号MACD2 | `MACD死叉 AND DIF>0`；白名单（需满足≥2项）：`近3日价格创20日新高，且该日DIF或MACD柱未创20日新高` / `本轮红柱峰值<上一轮红柱峰值 AND 价格本轮高点>上一轮高点` / `前3天MACD柱递减`；黑名单：`ADX>25 AND +DI>-DI` |
+| S5 | 卖出信号TREND | `个股趋势进入跌势` AND `大盘趋势=跌势`；黑名单：`close<BOLL下轨`、`RSI14<20` |
+| S6 | 卖出信号ATR | (`close < 移动止损价` OR `最大回撤>20%`) AND `close > BOLL下轨` |
 | S7 | 卖出信号KDJ | `KDJ死叉`；白名单：`K>80 AND 最高价创20个交易日新高 AND K不创新高` |
-| S8 | 卖出信号SAR | `close[2]>SAR[2]` AND `close[1]<=SAR[1]` AND `close<=SAR`；白名单（需满足≥1/2）：`+DI[1]>-DI[1]`、`close.shift(1)>MA20.shift(1)` |
+| S8 | 卖出信号SAR | (`close[1]>SAR[1]` AND `close<SAR*0.95`) OR (`close[2]>SAR[2]` AND `SAR[1]*0.95<=close[1]<SAR[1]` AND `close<SAR`)；白名单：`ADX>20 AND +DI[1]>-DI[1] AND close<MA20` |
 | — | 卖出 `-1` | 卖出信号BOLL1 OR 卖出信号BOLL2 OR 卖出信号MACD1 OR 卖出信号MACD2 OR 卖出信号ATR OR 卖出信号TREND OR 卖出信号KDJ OR 卖出信号SAR |
 | — | 观望 `0` | 其余 |
 
@@ -355,7 +355,7 @@ BOMA 的买入/卖出条件按交易日独立计算，不依赖当前是否持�
 - **白名单**：增强确认条件，需满足至少一半（向上取整）的条件；为空表示不额外限制；
 - **黑名单**：排除条件，任意一个满足即阻止该信号；为空表示不排除。
 
-当前买入信号BOLL 已配置 4 项白名单（需满足≥2项）和黑名单；买入信号MACD1 已配置 1 项白名单和 2 项黑名单；买入信号MACD2 已配置 3 项白名单和黑名单；买入信号TREND 已配置黑名单 `ADX14<20`；卖出信号BOLL1/BOLL2 已配置黑名单 `MACD红柱增加`；卖出信号MACD1 已配置 3 项白名单（需满足≥2项）；卖出信号MACD2 已配置 1 项白名单 `ADX14>20` 和黑名单 `close>MA20`；买入信号KDJ 基础条件 `KDJ金叉`，已配置 2 项白名单（需满足≥1项）：`K<20 AND 最低价创20个交易日新低 AND K不创新低` / `近3日K最大值>60 AND 40<K<60 AND (ADX>20 AND +DI>=-DI AND +DI>+DI[1])`；卖出信号KDJ 已配置白名单 `K>80 AND 最高价创20个交易日新高 AND K不创新高`；其余信号的白名单和黑名单均为空。
+当前买入信号BOLL 已配置 4 项白名单（需满足≥2项）和黑名单；买入信号MACD1 已配置 1 项白名单和 2 项黑名单；买入信号MACD2 已配置 3 项白名单和黑名单；买入信号TREND 已配置黑名单 `ADX14<20`；卖出信号BOLL1 基础条件 `跌破布林中轨`，白名单 `中轨走平或转下 AND 成交量≥1.2×VOL_MA5`；卖出信号BOLL2 已配置黑名单 `MACD红柱增加`；卖出信号MACD1 基础条件 `MACD死叉 AND -0.5*ATR14<DIF<0`，白名单（需满足≥2项）：`close<MA60 AND MA60近5日斜率向下` / `ADX>25 AND +DI<-DI` / `前10个交易日股价出现反弹，反弹高点未能突破MA60` / `死叉当天收盘价位于当日振幅下沿`，黑名单（任一）`股价创近5日新低但DIF未创新低（底背离）` / `RSI<30 AND KDJ_J<0`；卖出信号MACD2 基础条件 `MACD死叉 AND DIF>0`，白名单（需满足≥2项）：`近3日价格创20日新高，且该日DIF或MACD柱未创20日新高` / `本轮红柱峰值<上一轮红柱峰值 AND 价格本轮高点>上一轮高点` / `前3天MACD柱递减`，黑名单 `ADX>25 AND +DI>-DI`；买入信号KDJ 基础条件 `KDJ金叉`，已配置 2 项白名单（需满足≥1项）：`K<20 AND 最低价创20个交易日新低 AND K不创新低` / `近3日K最大值>60 AND 40<K<60 AND (ADX>20 AND +DI>=-DI AND +DI>+DI[1])`；卖出信号KDJ 已配置白名单 `K>80 AND 最高价创20个交易日新高 AND K不创新高`；卖出信号SAR 基础条件 `(close[1]>SAR[1] AND close<SAR*0.95) OR (close[2]>SAR[2] AND SAR[1]*0.95<=close[1]<SAR[1] AND close<SAR)`，白名单 `ADX>20 AND +DI[1]>-DI[1] AND close<MA20`；其余信号的白名单和黑名单均为空。
 
 BOMA 不再使用趋势覆盖规则；大盘跌势由全局买入黑名单阻止，个股趋势不再单独屏蔽买入或卖出。
 
@@ -389,7 +389,7 @@ BOMA 不再使用趋势覆盖规则；大盘跌势由全局买入黑名单阻止
 
 **参数：** `boll_period=20`、`boll_std=2`、`macd_fast=12`、`macd_slow=26`、`macd_signal=9`。
 
-**配置开关：** `squant.toml` 的 `[tool.stock-quant.boma]` 可为每个信号单独设置开关（键需加引号），`1`=启用、`0`=关闭，缺省启用。命令行 `--swbuy` / `--swsell` 按位置覆盖对应配置，优先级更高。买入位置顺序为 BOLL、MACD1、MACD2、ADX、TREND、KDJ、SAR；卖出位置顺序为 BOLL1、BOLL2、MACD1、MACD2、ATR、TREND、KDJ、SAR。
+**配置开关：** `squant.toml` 的 `[tool.stock-quant.boma]` 可为每个信号单独设置开关（键需加引号），`1`=启用、`0`=关闭，缺省启用。命令行 `--swbuy` / `--swsell` 按位置覆盖对应配置，优先级更高。买入位置顺序为 BOLL、MACD1、MACD2、ADX、TREND、KDJ、SAR；卖出位置顺序为 BOLL1、BOLL2、MACD1、MACD2、TREND、ATR、KDJ、SAR。
 ```toml
 [tool.stock-quant.boma]
 "买入信号BOLL" = 1
@@ -409,7 +409,7 @@ BOMA 不再使用趋势覆盖规则；大盘跌势由全局买入黑名单阻止
 各信号仅由对应配置开关控制：`1` 启用、`0` 忽略；未配置默认启用。
 
 > 说明：当前不再使用 RSI 过滤；卖出信号ATR 使用 ATR 移动止损或持仓最大回撤超过 20%。买入仍统一应用全局涨幅/指数/序号过滤。
-> 回测 HTML 的退出原因显示为“卖出信号BOLL1/BOLL2/MACD1/MACD2/ATR/TREND”，多个条件同时满足时用“/”连接。
+> 回测 HTML 的退出原因显示为“卖出信号BOLL1/BOLL2/MACD1/MACD2/TREND/ATR”，多个条件同时满足时用“/”连接。
 
 ## 二、多因子类策略
 

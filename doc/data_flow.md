@@ -472,7 +472,7 @@ MOM60
 |------|-----------|------|
 | 控制台报告 | stdout | 策略详情、排名、信号表 |
 | K 线/权益/ADL 图 | `output/*.png` | `ChartGenerator` |
-| HTML 报告 | `report/anlyze_*.html` | 单股/批量分析报告 |
+| HTML 报告 | `report/analyze_*.html` | 单股/批量分析报告（`analyze_<池>_e<结束日>_b<买数>s<卖数>_<mmddHHMM>.html`） |
 | 回测报告 | `report/back_*.html` | 批量/单股回测 |
 | 扫描结果 | 控制台 + 可选 HTML | Top N 股票 |
 | 股票池 | `input/pool.txt` | `代码 名称` |

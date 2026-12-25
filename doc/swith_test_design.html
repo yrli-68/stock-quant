@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>switch_test 设计文档</title>
+<style>
+body { font-family: "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; max-width: 1180px; margin: 0 auto; padding: 28px 36px; color: #2c3e50; background: #fafafa; line-height: 1.7; }
+h1 { border-bottom: 3px solid #3498db; padding-bottom: 10px; }
+h2 { border-bottom: 2px solid #bdc3c7; padding-bottom: 6px; margin-top: 34px; color: #1f618d; }
+h3 { color: #2471a3; margin-top: 24px; }
+table { border-collapse: collapse; width: 100%; margin: 12px 0 18px 0; font-size: 14px; background: #fff; }
+th, td { border: 1px solid #d5dbdb; padding: 8px 10px; text-align: left; vertical-align: top; }
+th { background: #3498db; color: #fff; text-align: center; }
+tr:nth-child(even) { background: #f7f9f9; }
+code { background: #eef2f3; padding: 1px 5px; border-radius: 3px; font-family: Consolas, Monaco, monospace; }
+pre { background: #1f2937; color: #e8eef5; padding: 14px 16px; border-radius: 6px; overflow-x: auto; line-height: 1.5; }
+pre code { background: transparent; color: inherit; padding: 0; }
+.note { background: #fef9e7; border-left: 4px solid #f1c40f; padding: 10px 14px; margin: 12px 0; }
+.info { background: #eaf2f8; border-left: 4px solid #3498db; padding: 10px 14px; margin: 12px 0; }
+ul, ol { padding-left: 24px; }
+.toc a { color: #2471a3; text-decoration: none; }
+.toc li { margin: 3px 0; }
+</style>
+</head>
+<body>
+
+<h1>switch_test 设计文档</h1>
+<div class="info">
+  <strong>脚本：</strong><code>switch_test.py</code><br>
+  <strong>用途：</strong>通过组合不同的 BOMA 开关，对 analyze 产生的买卖信号进行对照测试；提取各场景信号、统计好信号数量/占比、对比好信号保留与变化，并输出 HTML 汇总报告。
+</div>
+
+<h2 class="toc">目录</h2>
+<ul class="toc">
+  <li><a href="#overview">1. 总体流程</a></li>
+  <li><a href="#cli">2. 命令行参数与别名</a></li>
+  <li><a href="#baseline">3. 基准场景</a></li>
+  <li><a href="#scenarios">4. 场景生成逻辑</a></li>
+  <li><a href="#custom">5. 命令行显式开关场景</a></li>
+  <li><a href="#mask">6. --mask 筛选逻辑</a></li>
+  <li><a href="#analyze">7. analyze 调用与信号提取</a></li>
+  <li><a href="#quality">8. 信号质量口径</a></li>
+  <li><a href="#comparison">9. 汇总统计与对比计算</a></li>
+  <li><a href="#report">10. HTML 输出报告</a></li>
+  <li><a href="#filename">11. 报告文件名</a></li>
+  <li><a href="#console">12. 控制台输出</a></li>
+  <li><a href="#notes">13. 实现注意事项</a></li>
+</ul>
+
+<h2 id="overview">1. 总体流程</h2>
+<ol>
+  <li>解析 <code>switch_test.py</code> 自身参数，其余未知参数作为 analyze 参数保留。</li>
+  <li>根据 <code>--case</code>、<code>--mode</code>、<code>--sw</code>、<code>--mask</code>、<code>--base</code> 以及命令行显式传入的 <code>--switch/--swbuy/--swsell</code> 构建对比场景列表。</li>
+  <li>逐场景调用：
+    <pre><code>python main.py analyze &lt;analyze 参数&gt; &lt;场景开关参数&gt; --verbose --output-file &lt;临时报告&gt;</code></pre>
+  </li>
+  <li>从临时 analyze HTML 报告的 <code>信号质量表</code> 中提取信号记录。</li>
+  <li>以第一个场景（基准场景）为参照，计算各场景的信号总数、好信号数、好信号占比、平均涨幅%，以及好信号保留/消失/新增变化。</li>
+  <li>输出控制台表格和 <code>report/switch_*.html</code> 汇总报告。</li>
+</ol>
+
+<h2 id="cli">2. 命令行参数与别名</h2>
+<table>
+  <tr><th>参数</th><th>取值</th><th>默认</th><th>说明</th></tr>
+  <tr><td><code>--case</code></td><td>1 / 2 / 3 / 4</td><td>1</td><td>选择对比类型：条件组开关、买入信号开关、卖出信号开关、买卖信号组合。</td></tr>
+  <tr><td><code>--mode</code></td><td>individual / sequential / both</td><td>individual</td><td>individual=每次只开启一个开关；sequential=从全 0 逐位累计开启；both=两种都生成。</td></tr>
+  <tr><td><code>--out</code></td><td>目录路径</td><td><code>report</code></td><td>对比报告输出目录；相对路径相对于脚本所在项目根目录。</td></tr>
+  <tr><td><code>--sw</code></td><td>MASK</td><td>无</td><td>额外加入一个自定义开关场景。case1/2/3 为对应开关掩码；case4 为买入开关掩码。</td></tr>
+  <tr><td><code>--mask</code></td><td>MASK</td><td>无</td><td>只扫描 MASK 中为 1 的位对应的扫描场景；基准始终保留。</td></tr>
+  <tr><td><code>--base</code></td><td>MASK</td><td>按 case 默认基准</td><td>指定比较基准场景掩码；case1/2/3 为 6/8/8 位，case4 为 16 位（前 8 位 --swbuy，后 8 位 --swsell）。</td></tr>
+  <tr><td>其他未知参数</td><td>analyze 参数</td><td>—</td><td>透传给 analyze，例如 <code>-s</code>、<code>-sf</code>、<code>-st</code>、<code>-e</code>、<code>-g</code> 等。</td></tr>
+</table>
+<p>短横线别名：<code>-case</code>、<code>-mask</code>、<code>-mode</code>、<code>-out</code>、<code>-sw</code>。analyze 参数中的单横线长选项会按 <code>ANALYZE_LONG_OPTIONS</code> 兼容处理。</p>
+
+<h2 id="baseline">3. 基准场景</h2>
+<p>基准场景始终是每个 case 场景列表的第一个元素，用于计算好信号保留/消失/新增等对比指标。默认基准见下表；可通过 <code>--base MASK</code> 覆盖指定 case 的基准掩码。</p>
+<table>
+  <tr><th>case</th><th>基准参数</th><th>基准名称</th></tr>
+  <tr><td>case 1</td><td><code>--switch 000000</code></td><td>基准-全部关闭</td></tr>
+  <tr><td>case 2</td><td><code>--swbuy 11111111</code></td><td>基准-全部开启</td></tr>
+  <tr><td>case 3</td><td><code>--swsell 11111111</code></td><td>基准-全部开启</td></tr>
+  <tr><td>case 4</td><td><code>--swbuy 11111111 --swsell 11111111</code></td><td>基准-买卖全开</td></tr>
+</table>
+<div class="note">
+  case 2/3/4 的基准掩码是全 1，但 sequential/individual 扫描场景依旧从全 0 掩码开始生成。case 1 基准保持全 0。
+</div>
+
+<h2 id="scenarios">4. 场景生成逻辑</h2>
+
+<h3>4.1 case 1：条件组开关（--switch，6 位）</h3>
+<ul>
+  <li>基准：<code>--switch 000000</code>。</li>
+  <li>位顺序对应 <code>GROUP_LABELS</code>：</li>
+</ul>
+<table>
+  <tr><th>位</th><th>名称</th><th>掩码</th></tr>
+  <tr><td>1</td><td>买入白名单</td><td>100000</td></tr>
+  <tr><td>2</td><td>买入黑名单</td><td>010000</td></tr>
+  <tr><td>3</td><td>卖出白名单</td><td>001000</td></tr>
+  <tr><td>4</td><td>卖出黑名单</td><td>000100</td></tr>
+  <tr><td>5</td><td>全局买入黑名单</td><td>000010</td></tr>
+  <tr><td>6</td><td>全局卖出黑名单</td><td>000001</td></tr>
+</table>
+<p>sequential 从 <code>000000</code> 开始逐位累计开启并生成 <code>累计开启-&lt;名称&gt;</code>；individual 从 <code>000000</code> 每次只把一位设为 1，生成 <code>单独开启-&lt;名称&gt;</code>。</p>
+
+<h3>4.2 case 2：买入信号开关（--swbuy，8 位）</h3>
+<p>位顺序对应 <code>SWBUY_GROUPS</code>：B1 BOLL、B2 MACD1、B3 MACD2、B4 ADX、B5 TREND、B6 KDJ、B7 SAR（第 8 位为保留位/忽略位）。</p>
+<ul>
+  <li>基准：<code>--swbuy 11111111</code>（名称“基准-全部开启”）。</li>
+  <li>扫描场景从全 0 开始生成：sequential 生成累计开启掩码，individual 生成单独开启掩码。</li>
+</ul>
+
+<h3>4.3 case 3：卖出信号开关（--swsell，8 位）</h3>
+<p>位顺序对应 <code>SWSELL_GROUPS</code>：S1 BOLL1、S2 BOLL2、S3 MACD1、S4 MACD2、S5 TREND、S6 ATR、S7 KDJ、S8 SAR。</p>
+<ul>
+  <li>基准：<code>--swsell 11111111</code>（名称“基准-全部开启”）。</li>
+  <li>扫描场景从全 0 开始生成累计/单独开启场景。</li>
+</ul>
+
+<h3>4.4 case 4：买入 + 卖出组合（--swbuy + --swsell）</h3>
+<ul>
+  <li>基准：<code>--swbuy 11111111 --swsell 11111111</code>（名称“基准-买卖全开”）。</li>
+  <li>扫描场景以买卖均为 <code>00000000</code> 为基础：sequential 分别累计开启买入、再累计开启卖出；individual 分别单独开启 B1..B7 或 S1..S8，未操作的一侧为全 0。</li>
+  <li>场景中的 <code>mask</code> 展示格式为 <code>B=&lt;buy_mask&gt; S=&lt;sell_mask&gt;</code>。</li>
+</ul>
+
+<h2 id="custom">5. 命令行显式开关场景</h2>
+<p>若命令行在 analyze 参数中显式传入对应开关，脚本会将其作为一个额外对比场景插入到基准之后（与已有场景的 <code>run_masks</code> 完全相同则不重复添加）。</p>
+<table>
+  <tr><th>case</th><th>识别的命令行参数</th><th>新增场景</th></tr>
+  <tr><td>case 1</td><td><code>--switch MASK</code></td><td><code>指定开关(--switch)</code>，运行 <code>--switch MASK</code></td></tr>
+  <tr><td>case 2</td><td><code>--swbuy MASK</code></td><td><code>指定开关(--swbuy)</code>，运行 <code>--swbuy MASK</code></td></tr>
+  <tr><td>case 3</td><td><code>--swsell MASK</code></td><td><code>指定开关(--swsell)</code>，运行 <code>--swsell MASK</code></td></tr>
+  <tr><td>case 4</td><td><code>--swbuy MASK</code> 和/或 <code>--swsell MASK</code></td><td>
+    <code>指定开关(--swbuy)</code>、<code>指定开关(--swsell)</code> 或 <code>指定开关(--swbuy+--swsell)</code>，未传入的一侧使用全 0 掩码；mask 展示为 <code>B=... S=...</code>
+  </td></tr>
+</table>
+<p>脚本接管并会从 analyze 基础参数中剥离的选项：<code>--switch</code>、<code>--swbuy</code>、<code>--swsell</code>、<code>-of/--output-file</code>、<code>--verbose</code>；随后在每个场景中通过 <code>run_masks</code> 显式拼接到 analyze 命令。</p>
+
+<h2 id="mask">6. --mask 筛选逻辑</h2>
+<ul>
+  <li>case 1/2/3 的 <code>--mask</code> 长度分别为 6/8/8 位；case 4 为 16 位（前 8 位对应 <code>--swbuy</code>，后 8 位对应 <code>--swsell</code>）。</li>
+  <li>只对 sequential/individual 扫描场景过滤：某位为 0 时跳过该位生成的场景；基准和命令行显式自定义场景不受 <code>--mask</code> 影响。</li>
+  <li>掩码只允许 0/1；非法长度或字符会直接报错退出。</li>
+</ul>
+
+<h2 id="analyze">7. analyze 调用与信号提取</h2>
+<h3>7.1 调用方式</h3>
+<pre><code>python main.py analyze &lt;analyze_args&gt; &lt;option mask&gt; ... --verbose --output-file &lt;report_file&gt;</code></pre>
+<ul>
+  <li>每个场景使用临时 HTML 文件路径，执行完成后删除临时目录。</li>
+  <li>子进程设置 <code>PYTHONIOENCODING=utf-8</code>，工作目录为脚本所在项目根目录。</li>
+  <li>analyze 返回非 0 或未生成报告时，抛出异常并输出 stderr/stdout 尾部 3000 字符。</li>
+</ul>
+
+<h3>7.2 信号质量表解析</h3>
+<p>从 analyze 报告中的 <code>&lt;h2&gt;信号质量表&lt;/h2&gt;</code> 区域解析每个策略标题（<code>&lt;h3&gt;</code>）下的交易信号质量表，读取列：日期、股票代码、收盘价、信号（买入/卖出）、5日涨幅、信号质量、信号原因。</p>
+<ul>
+  <li>忽略 <code>信号质量 == N/A</code> 或信号方向非法的行。</li>
+  <li>按 5 日涨幅重新计算内部质量：买入涨幅 &gt; 0 为好；卖出涨幅 &lt; 0 为好；0% 归差。</li>
+  <li>按 <code>(策略, 日期, 股票代码, 信号方向)</code> 去重，并按日期/代码/策略/方向排序。</li>
+</ul>
+
+<h2 id="quality">8. 信号质量口径</h2>
+<table>
+  <tr><th>信号方向</th><th>好信号</th><th>非好信号（展示为“坏”）</th></tr>
+  <tr><td>买入</td><td>5日涨幅 &gt; 0%</td><td>5日涨幅 &le; 0%</td></tr>
+  <tr><td>卖出</td><td>5日涨幅 &lt; 0%</td><td>5日涨幅 &ge; 0%</td></tr>
+</table>
+<p>当前统计与报告聚焦好信号；内部仍提取全部信号用于计算信号总数和平均涨幅%。</p>
+
+<h2 id="comparison">9. 汇总统计与对比计算</h2>
+<h3>9.1 汇总统计表</h3>
+<table>
+  <tr><th>栏位</th><th>含义</th></tr>
+  <tr><td>场景</td><td>场景名称（基准、指定开关、累计开启-xxx、单独开启-xxx）</td></tr>
+  <tr><td>开关</td><td>场景对应的掩码；case4 为 <code>B=... S=...</code></td></tr>
+  <tr><td>启用条件组</td><td>基准为“无”，自定义为“自定义”，扫描场景为对应开关名称</td></tr>
+  <tr><td>信号总数</td><td>该场景提取到的全部信号记录数</td></tr>
+  <tr><td>好信号数</td><td>该场景中质量=好的信号数</td></tr>
+  <tr><td>好信号占比</td><td>好信号数 / 信号总数 × 100%，无信号为 N/A</td></tr>
+  <tr><td>平均涨幅%</td><td>该场景全部信号 5 日涨幅的算术平均值，无信号为 N/A</td></tr>
+</table>
+
+<h3>9.2 好信号对比（内部计算/控制台打印）</h3>
+<p>以基准场景中质量=好的信号集合为参照，对每个场景计算：</p>
+<ul>
+  <li>基准好信号数、当前好信号数；</li>
+  <li>保留好信号、消失好信号、新增好信号；</li>
+  <li>好信号保留率 = 保留好信号数 / 基准好信号数；</li>
+  <li>原因变化：保留好信号中基准原因与当前原因不同的数量。</li>
+</ul>
+<p>该对比结果在控制台仍以“好信号分析”表打印，但当前 HTML 报告中已不再输出“好信号分析”表。</p>
+
+<h2 id="report">10. HTML 输出报告</h2>
+<h3>10.1 报告头部信息</h3>
+<ul>
+  <li>生成时间、对比模式、对比类型（case、开关类型、标题、mask）、analyze 参数。</li>
+  <li>筛选口径说明：买入涨幅 &gt; 0% 为好，卖出涨幅 &lt; 0% 为好。</li>
+</ul>
+
+<h3>10.2 信号汇总统计</h3>
+<p>展示第 9.1 节所列场景统计表。</p>
+
+<h3>10.3 基准信号列表</h3>
+<p>报告仅展示<strong>基准场景的全部信号</strong>（不再只列好信号），列顺序为：</p>
+<table>
+  <tr><th>列</th><th>说明</th></tr>
+  <tr><td>日期</td><td>信号日期</td></tr>
+  <tr><td>股票代码</td><td>股票代码</td></tr>
+  <tr><td>收盘价</td><td>信号当日收盘价</td></tr>
+  <tr><td>信号</td><td>买入 / 卖出；列宽约 4 个汉字</td></tr>
+  <tr><td>信号原因</td><td>B/S 编号及原因；列宽约 8 个汉字</td></tr>
+  <tr><td>5日涨幅</td><td>信号后 5 日涨跌幅</td></tr>
+  <tr><td>信号质量</td><td>好 / 坏（内部“差”在报告中显示为“坏”）</td></tr>
+  <tr><td>各场景列</td><td>每个场景一列，标注 <code>*</code> 表示该信号在对应场景结果中仍存在</td></tr>
+</table>
+<p>“单独开启-”前缀在场景列标题中会被去除后展示。</p>
+
+<h3>10.4 报告中已移除的内容</h3>
+<ul>
+  <li>坏信号分析表及坏信号列表。</li>
+  <li>好信号分析表（HTML 中移除；控制台仍保留）。</li>
+</ul>
+
+<h2 id="filename">11. 报告文件名</h2>
+<pre><code>switch_&lt;股票池&gt;_&lt;开始yymmdd&gt;_&lt;结束yymmdd&gt;_case&lt;N&gt;_sw&lt;switch&gt;_b&lt;swbuy&gt;_s&lt;swsell&gt;_g&lt;基准好信号占比&gt;_&lt;mmddHHMM&gt;.html</code></pre>
+<ul>
+  <li><strong>股票池</strong>：取 <code>-sf</code> 文件名（不含扩展名）；未指定 <code>-sf</code> 时取 <code>-s</code> 股票代码，多个代码用 <code>_</code> 连接。</li>
+  <li><strong>开始/结束日期</strong>：取自 analyze 参数的 <code>-st/--start</code>、<code>-e/--end</code> 或 <code>-d/--duration</code>，格式为 <code>yymmdd</code>。</li>
+  <li><strong>sw/b/s 掩码</strong>：case1 的 sw 取场景中 <code>--switch</code> 掩码并集；case2/3/4 取对应扫描掩码并集和命令行掩码等；case1/2/3 未指定时对应字段用默认值处理（sw 默认 111111）。</li>
+  <li><strong>g 值</strong>：基准记录中好信号数占基准全部信号数的百分比整数部分。</li>
+  <li><strong>mmddHHMM</strong>：报告生成时间。</li>
+</ul>
+
+<h2 id="console">12. 控制台输出</h2>
+<ul>
+  <li>打印对比类型（case、选项、标题）、analyze 参数、场景筛选 mask（若有）、场景总数和模式。</li>
+  <li>逐场景打印进度、开关掩码、提取到的信号总数与好信号数。</li>
+  <li>运行结束后打印：信号汇总统计表、好信号分析表（控制台保留）以及 HTML 报告路径。</li>
+</ul>
+
+<h2 id="notes">13. 实现注意事项</h2>
+<ul>
+  <li>case 1/2/3/4 的基准掩码与扫描场景起始掩码分开处理：case 2/3/4 基准为全 1，但扫描场景从全 0 构造，以保持 individual/sequential 场景语义。</li>
+  <li>命令行显式传入的开关掩码会校验长度与 0/1 格式；重复场景（<code>run_masks</code> 完全相同）不会重复添加。</li>
+  <li>失败时异常包含场景开关与 analyze 输出尾部，便于定位具体场景。</li>
+  <li>报告中的场景列用于标记基准信号在各场景中的存在性，<code>*</code> 表示仍存在；删除或新增信号通过好信号分析（控制台）体现。</li>
+  <li>当前统计核心是先解析全部信号，再从中筛选好信号做保留率分析；坏信号不再单独分析或展示。</li>
+</ul>
+
+</body>
+</html>

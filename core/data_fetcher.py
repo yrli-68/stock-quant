@@ -375,6 +375,16 @@ def _cached_market_trade_dates(db_start: str, db_end: str) -> frozenset:
 _BAOSTOCK_SOCKET_TIMEOUT = 15.0
 
 
+def _baostock_socket_alive() -> bool:
+    """检查 Baostock 全局连接是否仍可用（避免复用已关闭 socket）。"""
+    try:
+        from baostock.common import context as _bs_context
+        sock = getattr(_bs_context, 'default_socket', None)
+        return sock is not None and sock.fileno() != -1
+    except Exception:
+        return False
+
+
 @contextlib.contextmanager
 def _baostock_socket_timeout(bs, timeout=_BAOSTOCK_SOCKET_TIMEOUT):
     """临时为 Baostock 连接设置 socket 超时，退出时恢复原值。"""
@@ -1268,13 +1278,18 @@ class DataFetcher:
         s = f'{start_date[:4]}-{start_date[4:6]}-{start_date[6:8]}'
         e = f'{end_date[:4]}-{end_date[4:6]}-{end_date[6:8]}'
         try:
-            df = ak.stock_zh_a_daily(
-                symbol=sina_code, start_date=s, end_date=e, adjust='')
+            df = self._run_with_timeout(
+                lambda: ak.stock_zh_a_daily(
+                    symbol=sina_code, start_date=s, end_date=e, adjust=''),
+                timeout=20)
         except Exception as ex:
             logger.error("akshare 获取 %s 数据失败: %s", symbol, ex)
             return pd.DataFrame()
 
-        if df is None or df.empty:
+        if df is None:
+            logger.warning("akshare 获取 %s 超时或无响应", symbol)
+            return pd.DataFrame()
+        if df.empty:
             logger.warning("akshare 返回空数据: %s", symbol)
             return pd.DataFrame()
 
@@ -1306,7 +1321,10 @@ class DataFetcher:
         逐只股票重复等待。
         """
         if getattr(self, '_bs_module', None) is not None:
-            return self._bs_module
+            if _baostock_socket_alive():
+                return self._bs_module
+            # 全局 socket 可能被测速线程 logout 或外部关闭，需重新登录
+            self._bs_module = None
         if getattr(self, '_bs_unavailable', False):
             return None
         try:
@@ -1340,7 +1358,7 @@ class DataFetcher:
     def _baostock_reset(self, mark_unavailable: bool = False) -> None:
         """关闭并清空 Baostock 会话；mark_unavailable=True 时本次运行禁用该源。"""
         bs = getattr(self, '_bs_module', None)
-        if bs is not None:
+        if bs is not None and _baostock_socket_alive():
             try:
                 import io
                 with contextlib.redirect_stdout(io.StringIO()):
@@ -2119,7 +2137,10 @@ class DataFetcher:
             import akshare as ak
             raw_symbol = self._normalize_a_stock_symbol(symbol)
             prefix = 'sz' if raw_symbol.startswith('399') else 'sh'
-            df = ak.stock_zh_index_daily(symbol=f'{prefix}{raw_symbol}')
+            df = self._run_with_timeout(
+                lambda: ak.stock_zh_index_daily(
+                    symbol=f'{prefix}{raw_symbol}'),
+                timeout=20)
             if df is not None and not df.empty:
                 df = df.rename(columns=str.lower)
                 df['date'] = pd.to_datetime(df['date'], errors='coerce')
